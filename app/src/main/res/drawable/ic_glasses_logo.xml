@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Simple glasses mark used by the factory test app launcher. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#111111"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M9,32
+            Q9,22 19,22
+            H40
+            Q51,22 51,33
+            V43
+            Q51,55 40,55
+            H20
+            Q9,55 9,43
+            Z
+            M57,33
+            Q57,22 68,22
+            H89
+            Q99,22 99,32
+            V43
+            Q99,55 88,55
+            H68
+            Q57,55 57,43
+            Z
+            M51,31
+            Q54,27 57,31
+            M9,30
+            L3,27
+            M99,30
+            L105,27
+            M27,72
+            H81
+            M38,72
+            Q42,84 54,84
+            Q66,84 70,72" />
+</vector>

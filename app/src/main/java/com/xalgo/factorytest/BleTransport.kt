@@ -1,0 +1,207 @@
+package com.xalgo.factorytest
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.util.UUID
+
+class BleTransport(private val context: Context, private val listener: Listener) {
+    interface Listener { fun status(s: String, connected: Boolean); fun devices(list: List<Device>); fun frame(p: FactoryProtocol.Parsed); fun error(s: String) }
+    data class Device(val name: String, val address: String, val rssi: Int)
+    private val manager = context.getSystemService(BluetoothManager::class.java)
+    private val adapter get() = manager?.adapter
+    private val handler = Handler(Looper.getMainLooper())
+    private val found = LinkedHashMap<String, ScanResult>()
+    private var scanning = false
+    private var ready = false
+    private var rssiMin = -120
+    private var rssiMax = 0
+    private var nameFilter = ""
+    private var gatt: BluetoothGatt? = null
+    private var write: BluetoothGattCharacteristic? = null
+    private val parser = FrameParser({ listener.frame(it) }, { listener.error("CRC校验失败") })
+    private val stop = Runnable { stopScan() }
+    private data class PendingWrite(val bytes: ByteArray, val callback: ((Boolean) -> Unit)?)
+    private val writes = ArrayDeque<PendingWrite>()
+    private var writing: PendingWrite? = null
+    private val writeTimeout = Runnable {
+        if (writing != null) {
+            close()
+            listener.status("BLE 写入超时，已断开", false)
+        }
+    }
+    private fun allowed() = Build.VERSION.SDK_INT < 31 || context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+    fun setRssiRange(min: Int, max: Int = 0) {
+        require(min in -120..0 && max in min..0)
+        rssiMin = min
+        rssiMax = max
+        listener.devices(filteredDevices())
+    }
+    fun setNameFilter(value: String) {
+        nameFilter = value.trim()
+        listener.devices(filteredDevices())
+    }
+    @SuppressLint("MissingPermission") private fun filteredDevices(): List<Device> = found.values
+        .filter { it.rssi in rssiMin..rssiMax }
+        .mapNotNull {
+            val name = it.scanRecord?.deviceName?.trim().orEmpty().ifBlank { it.device.name?.trim().orEmpty() }
+            if (name.isBlank() || (nameFilter.isNotBlank() && !name.contains(nameFilter, ignoreCase = true))) null
+            else Device(name, it.device.address, it.rssi)
+        }
+        .sortedByDescending { it.rssi }
+    private fun scanStatus(message: String) {
+        listener.status(if (ready) "BLE 已连接；$message" else message, ready)
+    }
+    @SuppressLint("MissingPermission") fun scan() {
+        if (!allowed()) { listener.error("请授予附近设备权限"); return }
+        val scanner = adapter?.bluetoothLeScanner ?: run { listener.error("蓝牙不可用或未打开"); return }
+        stopScan()
+        found.clear(); listener.devices(emptyList()); scanning = true
+        scanStatus("正在扫描有名称的 BLE 设备…")
+        scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
+        handler.removeCallbacks(stop); handler.postDelayed(stop, 7000)
+    }
+    @SuppressLint("MissingPermission") fun stopScan() {
+        handler.removeCallbacks(stop)
+        if (!scanning) return
+        adapter?.bluetoothLeScanner?.stopScan(callback)
+        scanning = false
+        val visible = filteredDevices()
+        listener.devices(visible)
+        scanStatus("扫描完成，RSSI 范围内 ${visible.size} 台")
+    }
+    @SuppressLint("MissingPermission") fun connect(address: String) {
+        if (!allowed()) { listener.error("请授予附近设备权限"); return }
+        if (found[address]?.rssi?.let { it in rssiMin..rssiMax } != true) {
+            listener.error("设备不在当前 RSSI 范围内，请重新扫描或调整范围")
+            return
+        }
+        stopScan(); close()
+        val d=try { adapter?.getRemoteDevice(address) } catch(_:Exception){null} ?: run { listener.error("设备不存在"); return }
+        listener.status("正在连接 $address…", false)
+        gatt=d.connectGatt(context,false,gattCallback,BluetoothDevice.TRANSPORT_LE)
+    }
+    @SuppressLint("MissingPermission") fun disconnect() { stopScan(); close(); listener.status("已断开", false) }
+    @SuppressLint("MissingPermission") private fun close() {
+        ready = false
+        gatt?.close(); gatt=null; write=null; parser.reset()
+        handler.removeCallbacks(writeTimeout)
+        val pending = listOfNotNull(writing) + writes.toList()
+        writing = null; writes.clear()
+        pending.forEach { it.callback?.invoke(false) }
+    }
+    fun send(bytes: ByteArray, onSent: ((Boolean) -> Unit)? = null): Boolean {
+        if (!ready || gatt == null || write == null) { onSent?.invoke(false); return false }
+        writes.addLast(PendingWrite(bytes.copyOf(), onSent))
+        pumpWrites()
+        return true
+    }
+    @SuppressLint("MissingPermission") private fun pumpWrites() {
+        if (writing != null || writes.isEmpty()) return
+        val next = writes.removeFirst()
+        writing = next
+        val g = gatt
+        val c = write
+        val accepted = try {
+            if (g == null || c == null) false
+            else {
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, next.bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                else { c.value = next.bytes; g.writeCharacteristic(c) }
+            }
+        } catch (_: Exception) { false }
+        if (accepted) handler.postDelayed(writeTimeout, 3000)
+        else completeWrite(false)
+    }
+    private fun completeWrite(success: Boolean) {
+        val sent = writing ?: return
+        handler.removeCallbacks(writeTimeout)
+        writing = null
+        if (!success && sent.callback == null) listener.error("BLE 写入失败")
+        sent.callback?.invoke(success)
+        pumpWrites()
+    }
+    @SuppressLint("MissingPermission") private fun setup(g: BluetoothGatt) {
+        val service = g.getService(UUID.fromString(FactoryProtocol.SERVICE_UUID))
+        write = service?.getCharacteristic(UUID.fromString(FactoryProtocol.WRITE_UUID))
+        val notify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.NOTIFY_UUID))
+        if (write == null || notify == null) { connectionFailed("未找到 5450 服务或 5451/5452 特征"); return }
+        val descriptor = notify.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
+        if (descriptor == null || !g.setCharacteristicNotification(notify, true)) {
+            connectionFailed("无法开启 BLE 通知"); return
+        }
+        val accepted = if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+        } else {
+            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            g.writeDescriptor(descriptor)
+        }
+        if (!accepted) connectionFailed("BLE 通知设置发送失败")
+    }
+    private fun connectionFailed(message: String) {
+        close()
+        listener.status("$message，已断开", false)
+        listener.error(message)
+    }
+    private val callback=object:ScanCallback(){ @SuppressLint("MissingPermission") override fun onScanResult(t:Int,r:ScanResult){
+        if (!scanning) return
+        val advertised = r.scanRecord?.deviceName?.trim().orEmpty()
+        val deviceName = r.device.name?.trim().orEmpty()
+        if (advertised.isNotBlank() || deviceName.isNotBlank()) {
+            found[r.device.address]=r
+            listener.devices(filteredDevices())
+        }
+    } override fun onScanFailed(c:Int){
+        scanning = false
+        handler.removeCallbacks(stop)
+        scanStatus("扫描失败: $c")
+        listener.error("扫描失败: $c")
+    } }
+    private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(g: BluetoothGatt, s: Int, new: Int) {
+            handler.post {
+                if (g !== gatt) return@post
+                if (new == BluetoothProfile.STATE_CONNECTED) {
+                    listener.status("已连接，正在发现服务…", false)
+                    if (!g.discoverServices()) connectionFailed("服务发现启动失败")
+                } else if (new == BluetoothProfile.STATE_DISCONNECTED) {
+                    close()
+                    listener.status("设备已断开", false)
+                }
+            }
+        }
+        override fun onServicesDiscovered(g: BluetoothGatt, s: Int) {
+            handler.post {
+                if (g !== gatt) return@post
+                if (s == BluetoothGatt.GATT_SUCCESS) setup(g) else connectionFailed("服务发现失败: $s")
+            }
+        }
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            handler.post {
+                if (g !== gatt || descriptor.uuid != UUID.fromString(FactoryProtocol.CCCD_UUID)) return@post
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    ready = true
+                    listener.status("BLE 已连接，通知已开启", true)
+                } else connectionFailed("BLE 通知开启失败: $status")
+            }
+        }
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            handler.post { if (g === gatt) completeWrite(status == BluetoothGatt.GATT_SUCCESS) }
+        }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            val bytes = c.value?.copyOf() ?: return
+            handler.post { if (g === gatt) parser.feed(bytes) }
+        }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) {
+            val bytes = v.copyOf()
+            handler.post { if (g === gatt) parser.feed(bytes) }
+        }
+    }
+}

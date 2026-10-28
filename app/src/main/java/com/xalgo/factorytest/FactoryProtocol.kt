@@ -1,0 +1,88 @@
+package com.xalgo.factorytest
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+object FactoryProtocol {
+    const val SERVICE_UUID = "00005450-0000-1000-8000-00805f9b34fb"
+    const val WRITE_UUID = "00005451-0000-1000-8000-00805f9b34fb"
+    const val NOTIFY_UUID = "00005452-0000-1000-8000-00805f9b34fb"
+    const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+    const val CMD_FACTORY = 0xFF
+    const val CMD_STREAM = 0x05
+    const val CMD_DEVICE = 0x05
+    const val KEY_DEVICE_STATUS = 0x01
+    const val CMD_GET = 0x03
+    const val KEY_MODE = 0x01
+    const val KEY_VERSION = 0x02
+    const val KEY_BLE_NON_SIGNALING = 0x07
+    const val KEY_BATTERY = 0x08
+    const val KEY_CHARGE = 0x09
+    const val KEY_PPG = 0x0A
+    const val KEY_GSENSOR = 0x0B
+    const val KEY_TEMP = 0x0D
+    const val KEY_NAND = 0x0D
+    const val KEY_DMIC = 0x0C
+    const val KEY_VAD = 0x12
+    const val KEY_SPEAKER = 0x13
+    const val KEY_BIO = 0x0A
+    const val KEY_WEAR = 0x09
+
+    fun crc16(bytes: ByteArray, length: Int = bytes.size): Int {
+        var crc = 0xFFFF
+        for (i in 0 until length) {
+            crc = crc xor (bytes[i].toInt() and 0xFF)
+            repeat(8) { crc = if ((crc and 1) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1 }
+        }
+        return crc and 0xFFFF
+    }
+    fun frame(cmd: Int, key: Int, payload: ByteArray = byteArrayOf()): ByteArray {
+        val n = 2 + payload.size
+        val out = ByteArray(n + 8)
+        out[0] = 0xBB.toByte(); out[1] = 2; out[2] = 0; out[3] = 0
+        out[4] = n.toByte(); out[5] = (n ushr 8).toByte(); out[6] = cmd.toByte(); out[7] = key.toByte()
+        payload.copyInto(out, 8)
+        val c = crc16(out, out.size - 2); out[out.size - 2] = c.toByte(); out[out.size - 1] = (c ushr 8).toByte()
+        return out
+    }
+    fun hex(data: ByteArray) = data.joinToString(" ") { "%02X".format(it.toInt() and 255) }
+    fun enter() = frame(CMD_FACTORY, KEY_MODE, byteArrayOf(1))
+    fun exit() = frame(CMD_FACTORY, KEY_MODE, byteArrayOf(0))
+    fun version() = frame(CMD_FACTORY, KEY_VERSION)
+    fun streamStart() = frame(CMD_STREAM, 2, byteArrayOf(4, 1))
+    fun streamStop() = frame(CMD_STREAM, 2, byteArrayOf(4, 2))
+    fun queryWear() = frame(CMD_GET, KEY_WEAR)
+    fun command(key: Int, payload: ByteArray = byteArrayOf()) = frame(CMD_FACTORY, key, payload)
+    fun devicePower(mode: Int) = frame(CMD_DEVICE, KEY_DEVICE_STATUS, byteArrayOf(mode.toByte()))
+
+    data class Parsed(val cmd: Int, val key: Int, val payload: ByteArray, val raw: ByteArray)
+    fun parse(frame: ByteArray): Parsed? {
+        if (frame.size < 10 || frame[0] != 0xBB.toByte()) return null
+        val n = (frame[4].toInt() and 255) or ((frame[5].toInt() and 255) shl 8)
+        if (n + 8 != frame.size || crc16(frame, frame.size - 2) != ((frame[frame.size-2].toInt() and 255) or ((frame[frame.size-1].toInt() and 255) shl 8))) return null
+        return Parsed(frame[6].toInt() and 255, frame[7].toInt() and 255, frame.copyOfRange(8, frame.size - 2), frame)
+    }
+    fun u16(a: ByteArray, i: Int) = (a[i].toInt() and 255) or ((a[i+1].toInt() and 255) shl 8)
+    fun i16(a: ByteArray, i: Int) = u16(a, i).let { if (it and 0x8000 != 0) it - 65536 else it }
+    fun i32(a: ByteArray, i: Int) = ByteBuffer.wrap(a, i, 4).order(ByteOrder.LITTLE_ENDIAN).int
+}
+
+class FrameParser(private val onFrame: (FactoryProtocol.Parsed) -> Unit, private val onCrcError: () -> Unit) {
+    private val buf = ArrayList<Byte>()
+    fun reset() = buf.clear()
+    fun feed(data: ByteArray) {
+        data.forEach { buf.add(it) }
+        while (true) {
+            while (buf.isNotEmpty() && buf[0] != 0xBB.toByte()) buf.removeAt(0)
+            if (buf.size < 6) return
+            val n = (buf[4].toInt() and 255) or ((buf[5].toInt() and 255) shl 8)
+            val total = n + 8
+            if (total < 10 || total > 16384) { buf.removeAt(0); continue }
+            if (buf.size < total) return
+            val f = ByteArray(total) { buf.removeAt(0) }
+            val p = FactoryProtocol.parse(f)
+            if (p != null) onFrame(p) else onCrcError()
+        }
+    }
+}
+
