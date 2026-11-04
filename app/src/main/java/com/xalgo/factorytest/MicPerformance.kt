@@ -63,10 +63,10 @@ object MicPerformanceAnalyzer {
         samples: ShortArray,
         minDb: Double,
         maxDb: Double,
-        peakMinDb: Double = -20.0,
-        peakMaxDb: Double = -3.0,
         targetHz: Double = 1000.0,
-        toleranceHz: Double = 50.0
+        toleranceHz: Double = 50.0,
+        peakMinDb: Double = -14.0,
+        peakMaxDb: Double = -6.0
     ): MicPerformanceResult {
         if (samples.size < 1600) {
             return MicPerformanceResult(false, false, false, false, -120.0, -120.0, 0.0, 0.0, 0.0, 0.0, "PCM 数据不足（${samples.size} samples）")

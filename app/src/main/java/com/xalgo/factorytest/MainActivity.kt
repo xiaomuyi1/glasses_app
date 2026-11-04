@@ -106,8 +106,10 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var dmicQuietMax = 2147483647
     private var dmicStandardMin = 1000
     private var dmicStandardMax = 2147483647
-    private var micAmpMinDb = -20.0
-    private var micAmpMaxDb = -10.0
+    private var micAmpMinDb = -18.0
+    private var micAmpMaxDb = -11.0
+    private var micPeakMinDb = -14.0
+    private var micPeakMaxDb = -6.0
     private var micFreqToleranceHz = 50.0
     private val micToneTargetHz = 1000.0
     private var micPerfActive = false
@@ -140,12 +142,14 @@ class MainActivity : Activity(), BleTransport.Listener {
         rssiMax = 0
         // Versioned keys ensure a previously saved broad -60..0 dBFS range
         // does not silently remain after the factory baseline is tightened.
-        micAmpMinDb = preferences.getString("mic_amp_min_db_v2", "-20")?.toDoubleOrNull() ?: -20.0
-        micAmpMaxDb = preferences.getString("mic_amp_max_db_v2", "-10")?.toDoubleOrNull() ?: -10.0
+        micAmpMinDb = preferences.getString("mic_amp_min_db_v4", "-18")?.toDoubleOrNull() ?: -18.0
+        micAmpMaxDb = preferences.getString("mic_amp_max_db_v4", "-11")?.toDoubleOrNull() ?: -11.0
+        micPeakMinDb = preferences.getString("mic_peak_min_db_v3", "-14")?.toDoubleOrNull() ?: -14.0
+        micPeakMaxDb = preferences.getString("mic_peak_max_db_v2", "-6")?.toDoubleOrNull() ?: -6.0
         // Use a new preference key so an older saved ±150 Hz setting cannot
         // silently keep the factory limit at the previous value.
         micFreqToleranceHz = preferences.getString("mic_freq_tolerance_hz_v2", "50")?.toDoubleOrNull()
-            ?.coerceIn(10.0, 1000.0) ?: 150.0
+            ?.coerceIn(10.0, 1000.0) ?: 50.0
         deviceNameFilter = preferences.getString("device_name", "").orEmpty()
         buildUi()
         ble = BleTransport(this, this)
@@ -300,6 +304,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         row("DMIC 静音下限", dmicQuietMin.toString()); row("DMIC 静音上限", dmicQuietMax.toString())
         row("DMIC 标准声音下限", dmicStandardMin.toString()); row("DMIC 标准声音上限", dmicStandardMax.toString())
         row("Mic幅度下限 dBFS", micAmpMinDb.toString()); row("Mic幅度上限 dBFS", micAmpMaxDb.toString())
+        row("Mic峰值下限 dBFS", micPeakMinDb.toString()); row("Mic峰值上限 dBFS", micPeakMaxDb.toString())
         row("Mic定频频率容差 Hz", micFreqToleranceHz.toString())
         val scroll = ScrollView(this).apply { addView(box) }
         AlertDialog.Builder(this).setTitle("测试参数").setView(scroll).setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
@@ -314,11 +319,15 @@ class MainActivity : Activity(), BleTransport.Listener {
             dmicStandardMin = int("DMIC 标准声音下限", dmicStandardMin); dmicStandardMax = int("DMIC 标准声音上限", dmicStandardMax)
             micAmpMinDb = text("Mic幅度下限 dBFS").toDoubleOrNull() ?: micAmpMinDb
             micAmpMaxDb = text("Mic幅度上限 dBFS").toDoubleOrNull() ?: micAmpMaxDb
+            micPeakMinDb = text("Mic峰值下限 dBFS").toDoubleOrNull() ?: micPeakMinDb
+            micPeakMaxDb = text("Mic峰值上限 dBFS").toDoubleOrNull() ?: micPeakMaxDb
             micFreqToleranceHz = (text("Mic定频频率容差 Hz").toDoubleOrNull() ?: micFreqToleranceHz)
                 .coerceIn(10.0, 1000.0)
             getSharedPreferences("scan_filter", MODE_PRIVATE).edit()
-                .putString("mic_amp_min_db_v2", micAmpMinDb.toString())
-                .putString("mic_amp_max_db_v2", micAmpMaxDb.toString())
+                .putString("mic_amp_min_db_v4", micAmpMinDb.toString())
+                .putString("mic_amp_max_db_v4", micAmpMaxDb.toString())
+                .putString("mic_peak_min_db_v3", micPeakMinDb.toString())
+                .putString("mic_peak_max_db_v2", micPeakMaxDb.toString())
                 .putString("mic_freq_tolerance_hz_v2", micFreqToleranceHz.toString()).apply()
             append("测试参数已保存")
         }.show()
@@ -610,11 +619,17 @@ class MainActivity : Activity(), BleTransport.Listener {
         val data = micPerfPcm.toByteArray()
         val samples = ShortArray(data.size / 2) { i -> ((data[i * 2].toInt() and 255) or (data[i * 2 + 1].toInt() shl 8)).toShort() }
         val r = MicPerformanceAnalyzer.analyzeFixedTone(
-            samples, micAmpMinDb, micAmpMaxDb, micToneTargetHz, micFreqToleranceHz
+            samples = samples,
+            minDb = micAmpMinDb,
+            maxDb = micAmpMaxDb,
+            targetHz = micToneTargetHz,
+            toleranceHz = micFreqToleranceHz,
+            peakMinDb = micPeakMinDb,
+            peakMaxDb = micPeakMaxDb
         )
         micPerfWave?.setData(samples)
         micPerfWaveOverlay?.setData(samples)
-        val message = "1 kHz 定频自动判定：幅度${if (r.amplitudePass) "通过" else "失败"}，频率${if (r.frequencyPass) "通过" else "失败"}\n${r.message}"
+        val message = "1 kHz 定频自动判定：RMS${if (r.amplitudePass) "通过" else "失败"}，峰值${if (r.peakPass) "通过" else "失败"}，频率${if (r.frequencyPass) "通过" else "失败"}\n${r.message}"
         finishMicPerformance(r.pass, message)
     }
     private fun startElectrodeNoiseTest() {
