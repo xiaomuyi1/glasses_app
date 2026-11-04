@@ -12,7 +12,7 @@ import android.os.Looper
 import java.util.UUID
 
 class BleTransport(private val context: Context, private val listener: Listener) {
-    interface Listener { fun status(s: String, connected: Boolean); fun devices(list: List<Device>); fun frame(p: FactoryProtocol.Parsed); fun error(s: String) }
+    interface Listener { fun status(s: String, connected: Boolean); fun devices(list: List<Device>); fun frame(p: FactoryProtocol.Parsed); fun audio(data: ByteArray); fun error(s: String) }
     data class Device(val name: String, val address: String, val rssi: Int)
     private val manager = context.getSystemService(BluetoothManager::class.java)
     private val adapter get() = manager?.adapter
@@ -25,6 +25,9 @@ class BleTransport(private val context: Context, private val listener: Listener)
     private var nameFilter = ""
     private var gatt: BluetoothGatt? = null
     private var write: BluetoothGattCharacteristic? = null
+    private var fileNotify: BluetoothGattCharacteristic? = null
+    private var audioNotify: BluetoothGattCharacteristic? = null
+    private var pendingNotifications = 0
     private val parser = FrameParser({ listener.frame(it) }, { listener.error("CRC校验失败") })
     private val stop = Runnable { stopScan() }
     private data class PendingWrite(val bytes: ByteArray, val callback: ((Boolean) -> Unit)?)
@@ -90,7 +93,7 @@ class BleTransport(private val context: Context, private val listener: Listener)
     @SuppressLint("MissingPermission") fun disconnect() { stopScan(); close(); listener.status("已断开", false) }
     @SuppressLint("MissingPermission") private fun close() {
         ready = false
-        gatt?.close(); gatt=null; write=null; parser.reset()
+        gatt?.close(); gatt=null; write=null; fileNotify=null; audioNotify=null; pendingNotifications=0; parser.reset()
         handler.removeCallbacks(writeTimeout)
         val pending = listOfNotNull(writing) + writes.toList()
         writing = null; writes.clear()
@@ -131,9 +134,13 @@ class BleTransport(private val context: Context, private val listener: Listener)
         val service = g.getService(UUID.fromString(FactoryProtocol.SERVICE_UUID))
         write = service?.getCharacteristic(UUID.fromString(FactoryProtocol.WRITE_UUID))
         val notify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.NOTIFY_UUID))
-        if (write == null || notify == null) { connectionFailed("未找到 5450 服务或 5451/5452 特征"); return }
+        fileNotify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.FILE_UUID))
+        audioNotify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.DATA_UUID))
+        if (write == null || notify == null || fileNotify == null) { connectionFailed("未找到 5450 服务或 5451/5452/5454 特征"); return }
         val descriptor = notify.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
-        if (descriptor == null || !g.setCharacteristicNotification(notify, true)) {
+        val fileDescriptor = fileNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
+        val audioDescriptor = audioNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
+        if (descriptor == null || fileDescriptor == null || !g.setCharacteristicNotification(notify, true) || !g.setCharacteristicNotification(fileNotify, true) || (audioNotify != null && (audioDescriptor == null || !g.setCharacteristicNotification(audioNotify, true)))) {
             connectionFailed("无法开启 BLE 通知"); return
         }
         val accepted = if (Build.VERSION.SDK_INT >= 33) {
@@ -142,7 +149,7 @@ class BleTransport(private val context: Context, private val listener: Listener)
             descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             g.writeDescriptor(descriptor)
         }
-        if (!accepted) connectionFailed("BLE 通知设置发送失败")
+        if (!accepted) connectionFailed("BLE 通知设置发送失败") else pendingNotifications = if (audioNotify != null) 3 else 2
     }
     private fun connectionFailed(message: String) {
         close()
@@ -186,10 +193,18 @@ class BleTransport(private val context: Context, private val listener: Listener)
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             handler.post {
                 if (g !== gatt || descriptor.uuid != UUID.fromString(FactoryProtocol.CCCD_UUID)) return@post
-                if (status == BluetoothGatt.GATT_SUCCESS) {
+                if (status != BluetoothGatt.GATT_SUCCESS) { connectionFailed("BLE 通知开启失败: $status"); return@post }
+                pendingNotifications--
+                if (pendingNotifications > 0) {
+                    val next = if (audioNotify == null || pendingNotifications == 2) fileNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID)) else audioNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
+                    val accepted = if (next == null) false else if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeDescriptor(next, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+                    } else { next.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; g.writeDescriptor(next) }
+                    if (!accepted) connectionFailed("文件通道通知设置失败")
+                } else {
                     ready = true
-                    listener.status("BLE 已连接，通知已开启", true)
-                } else connectionFailed("BLE 通知开启失败: $status")
+                    listener.status("BLE 已连接，通知已开启（含文件通道）", true)
+                }
             }
         }
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
@@ -197,11 +212,15 @@ class BleTransport(private val context: Context, private val listener: Listener)
         }
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             val bytes = c.value?.copyOf() ?: return
-            handler.post { if (g === gatt) parser.feed(bytes) }
+            handler.post { if (g === gatt) routeNotification(c, bytes) }
         }
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) {
             val bytes = v.copyOf()
-            handler.post { if (g === gatt) parser.feed(bytes) }
+            handler.post { if (g === gatt) routeNotification(c, bytes) }
         }
+    }
+    private fun routeNotification(c: BluetoothGattCharacteristic, bytes: ByteArray) {
+        if (c.uuid.toString().equals(FactoryProtocol.DATA_UUID, ignoreCase = true)) listener.audio(bytes)
+        else parser.feed(bytes)
     }
 }

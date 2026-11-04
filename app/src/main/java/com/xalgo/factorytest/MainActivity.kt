@@ -8,6 +8,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.media.MediaPlayer
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -16,6 +18,11 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.widget.*
 import android.app.Activity
+import android.os.Environment
+import java.io.File
+import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 import java.util.Locale
 
 class MainActivity : Activity(), BleTransport.Listener {
@@ -69,10 +76,59 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var accZMin = -8192
     private var accZMax = 9000
     private var expectedVersion = "1.00.01"
+    private data class OpsFile(val path: String, val size: Long)
+    private val opsFiles = ArrayList<OpsFile>()
+    private var opsDialog: AlertDialog? = null
+    private var opsList: LinearLayout? = null
+    private var opsStatus: TextView? = null
+    private var opsReceiving = false
+    private var opsPath = ""
+    private var opsName = ""
+    private var opsExpected = 0L
+    private var opsReceived = 0L
+    private var opsNextIndex = 1
+    private var opsSearchPage = 1
+    private var opsSearchTotal = 0
+    private var opsTempFile: File? = null
+    private var opsOutput: FileOutputStream? = null
+    private var opsStartedAtMs = 0L
+    private val opsTimeout = Runnable { if (opsReceiving) finishOps(false, "OPS 文件传输超时") }
+    private val opsSpeedTicker = object : Runnable {
+        override fun run() {
+            if (!opsReceiving || opsStartedAtMs == 0L) return
+            updateOpsSpeed(showLog = true)
+            handler.postDelayed(this, 1000L)
+        }
+    }
+    private val opsPacketSize = 4 * 1024
+    private val opsMaxPayload = opsPacketSize - 8 - 2 // packet header + CRC16
     private var dmicQuietMin = 1000
     private var dmicQuietMax = 2147483647
     private var dmicStandardMin = 1000
     private var dmicStandardMax = 2147483647
+    private var micAmpMinDb = -20.0
+    private var micAmpMaxDb = -10.0
+    private var micFreqToleranceHz = 50.0
+    private val micToneTargetHz = 1000.0
+    private var micPerfActive = false
+    private var micPerfAwaitingAck = false
+    private var micPerfCapturing = false
+    private var micPerfTailCapturing = false
+    private var micPerfMic = 0
+    private var micPerfStartedAt = 0L
+    private var micPerfFrames = 0
+    private val micPerfPcm = ByteArrayOutputStream()
+    private val micPerfParser = MicPcmParser { mic, pcm -> onMicPcmFrame(mic, pcm) }
+    private var micPerfPlayer: MediaPlayer? = null
+    private var micPerfDialog: AlertDialog? = null
+    private var micPerfStatus: TextView? = null
+    private var micPerfOutcome: TextView? = null
+    private var micPerfWave: MicPerformanceView? = null
+    private var micPerfWaveOverlay: MicWaveFixedOverlay? = null
+    private val micPerfTimeout = Runnable { if (micPerfActive && micPerfAwaitingAck) finishMicPerformance(false, "启动 PCM 测试无响应") }
+    private val micPerfFinish = Runnable { if (micPerfActive && !micPerfAwaitingAck) completeMicPerformance() }
+    private val micPerfStart = Runnable { startMicTonePlayback() }
+    private val micPerfPlaybackTimeout = Runnable { if (micPerfActive) finishMicPerformance(false, "1 kHz 测试音播放超时") }
     private data class TestStep(val name: String, val cmd: ByteArray, val expectCmd: Int, val expectKey: Int, val timeout: Long = 3000, val check: (FactoryProtocol.Parsed) -> Pair<Boolean,String>, val afterWriteDelayMs: Long = 0)
     private fun dp(v:Int)= (v*resources.displayMetrics.density).toInt()
     private fun tv(text:String,size:Float=14f)=TextView(this).apply{this.text=text;setTextSize(size);setPadding(dp(8),dp(5),dp(8),dp(5))}
@@ -82,6 +138,14 @@ class MainActivity : Activity(), BleTransport.Listener {
         val preferences = getSharedPreferences("scan_filter", MODE_PRIVATE)
         rssiMin = preferences.getInt("rssi_min", -120).coerceIn(-120, 0)
         rssiMax = 0
+        // Versioned keys ensure a previously saved broad -60..0 dBFS range
+        // does not silently remain after the factory baseline is tightened.
+        micAmpMinDb = preferences.getString("mic_amp_min_db_v2", "-20")?.toDoubleOrNull() ?: -20.0
+        micAmpMaxDb = preferences.getString("mic_amp_max_db_v2", "-10")?.toDoubleOrNull() ?: -10.0
+        // Use a new preference key so an older saved ±150 Hz setting cannot
+        // silently keep the factory limit at the previous value.
+        micFreqToleranceHz = preferences.getString("mic_freq_tolerance_hz_v2", "50")?.toDoubleOrNull()
+            ?.coerceIn(10.0, 1000.0) ?: 150.0
         deviceNameFilter = preferences.getString("device_name", "").orEmpty()
         buildUi()
         ble = BleTransport(this, this)
@@ -114,7 +178,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         val tip = tv("先点击进入产测，再点击功能方块测试", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
         root.addView(tip)
         val grid = GridLayout(this).apply { columnCount = 4; rowCount = 4; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "VAD", "喇叭", "BioAFE", "电极噪声", "AFE 佩戴", "重启", "关机")
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "AFE 佩戴", "重启", "关机")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
@@ -235,6 +299,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         row("固件版本号", expectedVersion)
         row("DMIC 静音下限", dmicQuietMin.toString()); row("DMIC 静音上限", dmicQuietMax.toString())
         row("DMIC 标准声音下限", dmicStandardMin.toString()); row("DMIC 标准声音上限", dmicStandardMax.toString())
+        row("Mic幅度下限 dBFS", micAmpMinDb.toString()); row("Mic幅度上限 dBFS", micAmpMaxDb.toString())
+        row("Mic定频频率容差 Hz", micFreqToleranceHz.toString())
         val scroll = ScrollView(this).apply { addView(box) }
         AlertDialog.Builder(this).setTitle("测试参数").setView(scroll).setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
             fun text(k: String) = fields[k]?.text?.toString()?.trim().orEmpty()
@@ -246,6 +312,14 @@ class MainActivity : Activity(), BleTransport.Listener {
             expectedVersion = text("固件版本号").ifBlank { expectedVersion }
             dmicQuietMin = int("DMIC 静音下限", dmicQuietMin); dmicQuietMax = int("DMIC 静音上限", dmicQuietMax)
             dmicStandardMin = int("DMIC 标准声音下限", dmicStandardMin); dmicStandardMax = int("DMIC 标准声音上限", dmicStandardMax)
+            micAmpMinDb = text("Mic幅度下限 dBFS").toDoubleOrNull() ?: micAmpMinDb
+            micAmpMaxDb = text("Mic幅度上限 dBFS").toDoubleOrNull() ?: micAmpMaxDb
+            micFreqToleranceHz = (text("Mic定频频率容差 Hz").toDoubleOrNull() ?: micFreqToleranceHz)
+                .coerceIn(10.0, 1000.0)
+            getSharedPreferences("scan_filter", MODE_PRIVATE).edit()
+                .putString("mic_amp_min_db_v2", micAmpMinDb.toString())
+                .putString("mic_amp_max_db_v2", micAmpMaxDb.toString())
+                .putString("mic_freq_tolerance_hz_v2", micFreqToleranceHz.toString()).apply()
             append("测试参数已保存")
         }.show()
     }
@@ -260,6 +334,11 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
     }
     private fun resetTestTilesForReconnect() {
+        if (micPerfActive) finishMicPerformance(false, "BLE 已断开")
+        micPerfDialog?.dismiss()
+        micPerfDialog = null
+        micPerfStatus = null
+        micPerfWave = null
         handler.removeCallbacksAndMessages(null)
         testing = false
         factoryMode = false
@@ -296,11 +375,13 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
     private fun onTileClicked(name: String) {
         if (testing) return
+        if (name == "OPS音频") { showOpsDialog(); return }
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
         if (!factoryMode) { Toast.makeText(this, "请先点击进入产测", Toast.LENGTH_SHORT).show(); return }
         if (testing) return
         if (name == "喇叭") { startSpeakerTest(); return }
         if (name == "DMIC") { startDmicTest(); return }
+        if (name == "Mic性能") { startMicPerformanceTest(); return }
         if (name == "电极噪声") { startElectrodeNoiseTest(); return }
         val step = tileStep(name) ?: return
         activeTile = name; setTile(name, 0xFFFFE082.toInt()); testing = true; current = step; result.text = "测试中：$name"
@@ -395,6 +476,147 @@ class MainActivity : Activity(), BleTransport.Listener {
         setTile("DMIC", 0xFFFFE082.toInt())
         nextStep()
     }
+    private fun startMicPerformanceTest() {
+        if (micPerfActive) return
+        val choices = arrayOf("Mic1", "Mic2", "Mic3", "Mic4")
+        AlertDialog.Builder(this).setTitle("选择测试 Mic")
+            .setItems(choices) { _, which -> beginMicPerformance(which + 1) }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun beginMicPerformance(mic: Int) {
+        if (!connected || !factoryMode || testing) return
+        micPerfActive = true
+        micPerfAwaitingAck = true
+        micPerfCapturing = false
+        micPerfTailCapturing = false
+        micPerfMic = mic
+        micPerfFrames = 0
+        micPerfStartedAt = SystemClock.elapsedRealtime()
+        micPerfPcm.reset()
+        micPerfParser.reset()
+        activeTile = "Mic性能"
+        testing = true
+        setTile("Mic性能", 0xFFFFE082.toInt())
+        result.text = "测试中：Mic$mic 1 kHz 定频"
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        micPerfStatus = tv("正在启动 Mic$mic 原始 PCM…", 13f).apply { setTextColor(Color.BLACK) }
+        micPerfOutcome = tv("判定中…", 22f).apply {
+            setTextColor(0xFF616161.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        micPerfWave = MicPerformanceView(this)
+        micPerfWaveOverlay = MicWaveFixedOverlay(this)
+        val waveScroll = MicWaveScrollView(this).apply {
+            isFillViewport = true
+            isHorizontalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            addView(micPerfWave, android.widget.FrameLayout.LayoutParams(-2, -1))
+        }
+        val waveFrame = FrameLayout(this).apply {
+            addView(waveScroll, FrameLayout.LayoutParams(-1, -1))
+            addView(micPerfWaveOverlay, FrameLayout.LayoutParams(-1, -1))
+        }
+        content.addView(micPerfOutcome)
+        content.addView(micPerfStatus)
+        content.addView(tv("默认全览；双指捏合放大或缩小，放大后单指左右滑动查看", 12f))
+        content.addView(waveFrame, LinearLayout.LayoutParams(-1, dp(260)))
+        micPerfDialog = AlertDialog.Builder(this).setTitle("Mic$mic 性能测试（1 kHz）").setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("关闭", null).create()
+        micPerfDialog?.setOnDismissListener { if (micPerfActive) stopMicPerformance(false) }
+        micPerfDialog?.show()
+        micPerfDialog?.window?.setLayout((resources.displayMetrics.widthPixels * 0.96f).toInt(), -2)
+        append("TX Mic$mic PCM: ${FactoryProtocol.hex(FactoryProtocol.micRawStart(mic))}")
+        if (!ble.send(FactoryProtocol.micRawStart(mic))) { finishMicPerformance(false, "PCM 测试指令发送失败"); return }
+        handler.postDelayed(micPerfTimeout, 3000L)
+    }
+
+    private fun onMicPcmFrame(mic: Int, pcm: ShortArray) {
+        if (!micPerfActive || !micPerfCapturing || mic != micPerfMic) return
+        micPerfFrames++
+        val bytes = ByteArray(pcm.size * 2)
+        for (i in bytes.indices) bytes[i] = if ((i and 1) == 0) (pcm[i / 2].toInt() and 255).toByte() else (pcm[i / 2].toInt() shr 8).toByte()
+        micPerfPcm.write(bytes)
+        val phase = if (micPerfTailCapturing) "1 kHz 测试音已结束，继续接收 200 ms PCM" else "正在播放 1 kHz 测试音并采集 PCM"
+        micPerfStatus?.text = "Mic$mic $phase：已收 ${micPerfPcm.size() / 2} samples"
+    }
+
+    private fun startMicTonePlayback() {
+        if (!micPerfActive || micPerfAwaitingAck) return
+        val player = MediaPlayer.create(this, R.raw.mic_tone_1khz_1s_16k_mono)
+        if (player == null) { finishMicPerformance(false, "无法打开 1 kHz 测试音"); return }
+        micPerfPlayer = player
+        micPerfPcm.reset()
+        micPerfFrames = 0
+        micPerfCapturing = true
+        micPerfTailCapturing = false
+        micPerfStatus?.text = "正在播放 1 kHz 测试音并采集 Mic$micPerfMic…"
+        player.setOnCompletionListener { completed ->
+            if (micPerfActive && micPerfPlayer === completed) {
+                handler.removeCallbacks(micPerfPlaybackTimeout)
+                micPerfTailCapturing = true
+                micPerfStatus?.text = "1 kHz 测试音已结束，继续接收 200 ms PCM…"
+                handler.postDelayed(micPerfFinish, 200L)
+            }
+        }
+        player.setOnErrorListener { failed, _, _ ->
+            if (micPerfPlayer === failed) {
+                micPerfPlayer = null
+                failed.release()
+                finishMicPerformance(false, "1 kHz 测试音播放失败")
+            }
+            true
+        }
+        // The timeout only handles a missing playback callback; normal capture
+        // ends 200 ms after MediaPlayer reports actual playback completion.
+        handler.postDelayed(micPerfPlaybackTimeout, player.duration.toLong() + 5000L)
+        player.start()
+    }
+
+    private fun stopMicPerformance(passive: Boolean) {
+        if (!micPerfActive) return
+        handler.removeCallbacks(micPerfStart); handler.removeCallbacks(micPerfPlaybackTimeout)
+        handler.removeCallbacks(micPerfTimeout); handler.removeCallbacks(micPerfFinish)
+        micPerfPlayer?.stop(); micPerfPlayer?.release(); micPerfPlayer = null
+        ble.send(FactoryProtocol.micRawStop())
+        micPerfActive = false; micPerfAwaitingAck = false
+        micPerfCapturing = false
+        testing = false; current = null
+        if (passive) setTile("Mic性能", 0xFFF2F2F2.toInt())
+    }
+
+    private fun finishMicPerformance(pass: Boolean, message: String) {
+        if (!micPerfActive) return
+        handler.removeCallbacks(micPerfStart); handler.removeCallbacks(micPerfPlaybackTimeout)
+        handler.removeCallbacks(micPerfTimeout); handler.removeCallbacks(micPerfFinish)
+        micPerfPlayer?.stop(); micPerfPlayer?.release(); micPerfPlayer = null
+        ble.send(FactoryProtocol.micRawStop())
+        micPerfActive = false; micPerfAwaitingAck = false; micPerfCapturing = false; testing = false; current = null
+        val outcome = if (pass) "PASS" else "FAIL"
+        setTile("Mic性能", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        result.text = "结果：Mic$micPerfMic $outcome"
+        append("Mic$micPerfMic 性能：$outcome - $message")
+        micPerfOutcome?.apply {
+            text = outcome
+            setTextColor(if (pass) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
+        }
+        micPerfStatus?.text = message
+        micPerfDialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.text = "关闭"
+    }
+
+    private fun completeMicPerformance() {
+        if (!micPerfActive || micPerfAwaitingAck) return
+        val data = micPerfPcm.toByteArray()
+        val samples = ShortArray(data.size / 2) { i -> ((data[i * 2].toInt() and 255) or (data[i * 2 + 1].toInt() shl 8)).toShort() }
+        val r = MicPerformanceAnalyzer.analyzeFixedTone(
+            samples, micAmpMinDb, micAmpMaxDb, micToneTargetHz, micFreqToleranceHz
+        )
+        micPerfWave?.setData(samples)
+        micPerfWaveOverlay?.setData(samples)
+        val message = "1 kHz 定频自动判定：幅度${if (r.amplitudePass) "通过" else "失败"}，频率${if (r.frequencyPass) "通过" else "失败"}\n${r.message}"
+        finishMicPerformance(r.pass, message)
+    }
     private fun startElectrodeNoiseTest() {
         activeTile = "电极噪声"
         queue.clear()
@@ -446,6 +668,8 @@ class MainActivity : Activity(), BleTransport.Listener {
             val newlyConnected = connected && !this.connected
             this.connected = connected
             if (!connected && electrodeNoiseActive) finishElectrodeNoise(false, "BLE 已断开")
+            if (!connected && micPerfActive) finishMicPerformance(false, "BLE 已断开")
+            if (!connected && opsReceiving) finishOps(false, "BLE 已断开，OPS 传输中止")
             status.text="状态：$s"
             scanStatus?.text = s
             status.setTextColor(if (connected) 0xFF1B5E20.toInt() else Color.BLACK)
@@ -477,8 +701,24 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
     }
     override fun error(s:String){append("错误：$s");runOnUiThread{scanStatus?.text=s;Toast.makeText(this,s,Toast.LENGTH_SHORT).show()}}
+    override fun audio(data: ByteArray) {
+        if (micPerfActive) micPerfParser.feed(data)
+    }
     override fun frame(p: FactoryProtocol.Parsed) {
         runOnUiThread {
+            if (handleOpsFrame(p)) return@runOnUiThread
+            if (micPerfActive && p.cmd == FactoryProtocol.CMD_FACTORY && p.key == FactoryProtocol.KEY_MIC_RAW) {
+                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
+                if (micPerfAwaitingAck) {
+                    micPerfAwaitingAck = false
+                    handler.removeCallbacks(micPerfTimeout)
+                    if (!ok) { finishMicPerformance(false, "眼镜拒绝启动 PCM") ; return@runOnUiThread }
+                    micPerfCapturing = false
+                    micPerfStatus?.text = "已启动 PCM，200 ms 后播放 1 kHz 测试音…"
+                    handler.postDelayed(micPerfStart, 200L)
+                }
+                return@runOnUiThread
+            }
             // Suppress the high-rate stream even after stopping, when buffered packets may still arrive.
             val electrodeProtocol = electrodeNoiseActive || (p.cmd == 0x04 && p.key == 0x01)
             if (!electrodeProtocol) append("RX CMD=${p.cmd.toString(16).uppercase()} KEY=${p.key.toString(16).uppercase()} ${FactoryProtocol.hex(p.payload)}")
@@ -492,6 +732,197 @@ class MainActivity : Activity(), BleTransport.Listener {
             val (pass, value) = try { c.check(p) } catch (e: Exception) { false to "解析异常 ${e.message}" }
             finishStep(pass, value)
         }
+    }
+
+    private fun showOpsDialog() {
+        if (!connected) { error("请先连接设备"); return }
+        if (opsDialog?.isShowing == true) { requestOpsFiles(); return }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        opsStatus = tv("正在查询眼镜内的 .ops 文件…", 13f).apply { setTextColor(Color.BLACK) }
+        opsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(opsStatus)
+        box.addView(ScrollView(this).apply { addView(opsList) }, LinearLayout.LayoutParams(-1, dp(300)))
+        opsDialog = AlertDialog.Builder(this).setTitle("OPS 音频传输测试").setView(box)
+            .setPositiveButton("刷新", null).setNegativeButton("关闭", null).create()
+        opsDialog?.setOnDismissListener { opsDialog = null; opsList = null; opsStatus = null }
+        opsDialog?.show()
+        opsDialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener { requestOpsFiles() }
+        requestOpsFiles()
+    }
+
+    private fun requestOpsFiles() {
+        opsStatus?.text = "正在查询 .ops 文件…"
+        opsList?.removeAllViews()
+        opsFiles.clear()
+        opsSearchPage = 1
+        opsSearchTotal = 0
+        if (!ble.send(FactoryProtocol.fileSearch())) { opsStatus?.text = "查询发送失败"; return }
+        append("TX 查询 OPS 文件列表")
+    }
+
+    private fun renderOpsFiles() {
+        val list = opsList ?: return
+        list.removeAllViews()
+        if (opsFiles.isEmpty()) {
+            opsStatus?.text = "未找到 .ops 文件"
+            return
+        }
+        opsStatus?.text = "找到 ${opsFiles.size} 个 .ops 文件（传输完成后固件会删除源文件）"
+        opsFiles.forEach { file ->
+            val name = file.path.substringAfterLast('/').ifBlank { file.path }
+            list.addView(button("$name\n${file.size} B") { startOpsDownload(file) }.apply {
+                isAllCaps = false; setTextColor(Color.BLACK)
+            })
+        }
+    }
+
+    private fun startOpsDownload(file: OpsFile) {
+        if (opsReceiving) return
+        opsReceiving = true
+        opsPath = file.path
+        opsName = file.path.substringAfterLast('/').ifBlank { "audio.ops" }
+        opsExpected = file.size
+        opsReceived = 0
+        opsNextIndex = 1
+        // Start timing when the first file data packet arrives, so the rate
+        // measures the file transfer itself rather than command/setup latency.
+        opsStartedAtMs = 0L
+        handler.removeCallbacks(opsSpeedTicker)
+        try {
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "ops").apply { mkdirs() }
+            opsTempFile = File(dir, ".${opsName}.part")
+            opsOutput = FileOutputStream(opsTempFile!!)
+        } catch (e: Exception) {
+            finishOps(false, "OPS 临时文件创建失败：${e.message}")
+            return
+        }
+        opsDialog?.dismiss()
+        result.text = "OPS 传输中：0 / ${opsExpected} B"
+        setTile("OPS音频", 0xFFFFE082.toInt())
+        append("开始接收 $opsPath，大小 ${opsExpected} B")
+        handler.removeCallbacks(opsTimeout)
+        handler.postDelayed(opsTimeout, 15000)
+        if (!ble.send(FactoryProtocol.fileRead(file.path))) finishOps(false, "OPS 文件读取指令发送失败")
+    }
+
+    private fun handleOpsFrame(p: FactoryProtocol.Parsed): Boolean {
+        if (p.cmd != FactoryProtocol.CMD_FILE) return false
+        if (p.key == FactoryProtocol.KEY_FILE_SEARCH) {
+            if (p.payload.size < 4) { opsStatus?.text = "文件列表响应异常"; return true }
+            opsSearchTotal = (p.payload[0].toInt() and 255) or ((p.payload[1].toInt() and 255) shl 8)
+            val responsePage = (p.payload[2].toInt() and 255) or ((p.payload[3].toInt() and 255) shl 8)
+            var i = 4
+            while (i < p.payload.size) {
+                if (i + 4 > p.payload.size) break
+                val size = (p.payload[i].toLong() and 255) or ((p.payload[i + 1].toLong() and 255) shl 8) or
+                    ((p.payload[i + 2].toLong() and 255) shl 16) or ((p.payload[i + 3].toLong() and 255) shl 24)
+                i += 4
+                var end = i
+                while (end < p.payload.size && p.payload[end].toInt() != 0) end++
+                val path = String(p.payload, i, end - i, Charsets.UTF_8)
+                if (path.endsWith(".ops", true)) opsFiles.add(OpsFile(path, size))
+                i = end + 1
+            }
+            val totalPages = (opsSearchTotal + 9) / 10
+            if (responsePage < totalPages) {
+                opsSearchPage = responsePage + 1
+                opsStatus?.text = "正在查询 .ops 文件（第 $opsSearchPage / $totalPages 页）…"
+                if (!ble.send(FactoryProtocol.fileSearch(page = opsSearchPage))) opsStatus?.text = "文件列表分页查询发送失败"
+            } else renderOpsFiles()
+            return true
+        }
+        if (p.key == FactoryProtocol.KEY_FILE_DATA && opsReceiving) {
+            // The file packet uses the same BB frame layout. Its payload is raw OPS bytes.
+            if (p.index != opsNextIndex) {
+                finishOps(false, "OPS 分包序号错误：期望 $opsNextIndex，收到 ${p.index}")
+                return true
+            }
+            val declaredLen = (p.raw[4].toInt() and 255) or ((p.raw[5].toInt() and 255) shl 8)
+            if (declaredLen != p.payload.size + 2) {
+                finishOps(false, "OPS 分包长度错误")
+                return true
+            }
+            if (p.raw.size > opsPacketSize || p.payload.size > opsMaxPayload) {
+                finishOps(false, "OPS 分包超过 4 KiB：${p.raw.size} B")
+                return true
+            }
+            opsNextIndex = (opsNextIndex + 1) and 0xFFFF
+            try { opsOutput?.write(p.payload) }
+            catch (e: Exception) { finishOps(false, "OPS 文件写入失败：${e.message}"); return true }
+            if (opsStartedAtMs == 0L) {
+                opsStartedAtMs = SystemClock.elapsedRealtime()
+                handler.postDelayed(opsSpeedTicker, 1000L)
+            }
+            opsReceived += p.payload.size
+            updateOpsSpeed(showLog = false)
+            append("RX OPS 分包 index=${p.index} ${p.payload.size} B，累计 $opsReceived B")
+            handler.removeCallbacks(opsTimeout)
+            handler.postDelayed(opsTimeout, 15000)
+            return true
+        }
+        if (p.key == FactoryProtocol.KEY_FILE_READ && opsReceiving) {
+            val state = p.payload.firstOrNull()?.toInt()?.and(255) ?: 0
+            when (state) {
+                2 -> finishOps(opsExpected <= 0L || opsReceived == opsExpected, "OPS 文件传输完成")
+                3 -> finishOps(false, "眼镜端 OPS 传输超时")
+                0 -> finishOps(false, "眼镜端无法打开 OPS 文件")
+            }
+            return true
+        }
+        return true
+    }
+
+    private fun finishOps(pass: Boolean, message: String) {
+        if (!opsReceiving) return
+        opsReceiving = false
+        handler.removeCallbacks(opsTimeout)
+        handler.removeCallbacks(opsSpeedTicker)
+        try { opsOutput?.flush(); opsOutput?.close() } catch (_: Exception) { }
+        opsOutput = null
+        val temp = opsTempFile
+        opsTempFile = null
+        if (pass) {
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "ops").apply { mkdirs() }
+            val out = File(dir, opsName)
+            try {
+                if (temp == null || !temp.exists() || !temp.renameTo(out)) throw IllegalStateException("无法重命名临时文件")
+            } catch (e: Exception) {
+                temp?.delete()
+                append("OPS 保存失败：${e.message}")
+                result.text = "结果：OPS 音频 FAIL"
+                setTile("OPS音频", 0xFFFFCDD2.toInt())
+                return
+            }
+            val elapsedMs = if (opsStartedAtMs > 0L) {
+                (SystemClock.elapsedRealtime() - opsStartedAtMs).coerceAtLeast(1L)
+            } else 0L
+            val averageBytesPerSecond = if (elapsedMs > 0L) opsReceived * 1000.0 / elapsedMs else 0.0
+            val elapsedText = String.format(Locale.US, "%.2f s", elapsedMs / 1000.0)
+            append("$message，已保存 ${out.absolutePath}，文件接收用时 $elapsedText，平均速度 ${formatSpeed(averageBytesPerSecond)}")
+            result.text = "结果：OPS 音频 PASS（${opsReceived} B，${formatSpeed(averageBytesPerSecond)}，用时 $elapsedText）"
+            setTile("OPS音频", 0xFFC8E6C9.toInt())
+        } else {
+            temp?.delete()
+            append("$message，已接收 $opsReceived / $opsExpected B")
+            result.text = "结果：OPS 音频 FAIL"
+            setTile("OPS音频", 0xFFFFCDD2.toInt())
+        }
+    }
+    private fun formatSpeed(bytesPerSecond: Double): String {
+        return if (bytesPerSecond >= 1024.0 * 1024.0) {
+            String.format(Locale.US, "%.2f MB/s", bytesPerSecond / (1024.0 * 1024.0))
+        } else {
+            String.format(Locale.US, "%.1f KB/s", bytesPerSecond / 1024.0)
+        }
+    }
+    private fun updateOpsSpeed(showLog: Boolean) {
+        if (opsStartedAtMs == 0L) return
+        val elapsedMs = (SystemClock.elapsedRealtime() - opsStartedAtMs).coerceAtLeast(1L)
+        val averageBytesPerSecond = opsReceived * 1000.0 / elapsedMs
+        val elapsedText = String.format(Locale.US, "%.2f s", elapsedMs / 1000.0)
+        val speedText = formatSpeed(averageBytesPerSecond)
+        result.text = "OPS 传输中：$opsReceived / ${if (opsExpected > 0) opsExpected else "?"} B，速率 $speedText，用时 $elapsedText"
+        if (showLog) append("OPS 传输速率：$speedText，累计 $opsReceived B，用时 $elapsedText")
     }
     private fun step(name:String,cmd:ByteArray,ec:Int,ek:Int,timeout:Long=3000,check:(FactoryProtocol.Parsed)->Pair<Boolean,String>)=TestStep(name,cmd,ec,ek,timeout,check)
     private fun dmicSteps(): List<TestStep> {
@@ -913,9 +1344,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         frame.addView(marker, lp)
     }
-    private fun stopTest(reason:String){if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
+    override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
+
 
 
 

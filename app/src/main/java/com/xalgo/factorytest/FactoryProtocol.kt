@@ -7,8 +7,11 @@ object FactoryProtocol {
     const val SERVICE_UUID = "00005450-0000-1000-8000-00805f9b34fb"
     const val WRITE_UUID = "00005451-0000-1000-8000-00805f9b34fb"
     const val NOTIFY_UUID = "00005452-0000-1000-8000-00805f9b34fb"
+    const val DATA_UUID = "00005453-0000-1000-8000-00805f9b34fb"
+    const val FILE_UUID = "00005454-0000-1000-8000-00805f9b34fb"
     const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
     const val CMD_FACTORY = 0xFF
+    const val CMD_FILE = 0x06
     const val CMD_STREAM = 0x05
     const val CMD_DEVICE = 0x05
     const val KEY_DEVICE_STATUS = 0x01
@@ -25,8 +28,12 @@ object FactoryProtocol {
     const val KEY_DMIC = 0x0C
     const val KEY_VAD = 0x12
     const val KEY_SPEAKER = 0x13
+    const val KEY_MIC_RAW = 0x14
     const val KEY_BIO = 0x0A
     const val KEY_WEAR = 0x09
+    const val KEY_FILE_SEARCH = 0x01
+    const val KEY_FILE_READ = 0x02
+    const val KEY_FILE_DATA = 0x08
 
     fun crc16(bytes: ByteArray, length: Int = bytes.size): Int {
         var crc = 0xFFFF
@@ -53,14 +60,20 @@ object FactoryProtocol {
     fun streamStop() = frame(CMD_STREAM, 2, byteArrayOf(4, 2))
     fun queryWear() = frame(CMD_GET, KEY_WEAR)
     fun command(key: Int, payload: ByteArray = byteArrayOf()) = frame(CMD_FACTORY, key, payload)
+    fun micRawStart(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(1, mic.toByte()))
+    fun micRawStop() = command(KEY_MIC_RAW, byteArrayOf(0, 0))
     fun devicePower(mode: Int) = frame(CMD_DEVICE, KEY_DEVICE_STATUS, byteArrayOf(mode.toByte()))
+    fun fileSearch(type: Int = 1, page: Int = 1) = frame(CMD_FILE, KEY_FILE_SEARCH, byteArrayOf(type.toByte(), page.toByte(), (page ushr 8).toByte()))
+    fun fileRead(path: String) = frame(CMD_FILE, KEY_FILE_READ, path.toByteArray(Charsets.UTF_8) + byteArrayOf(0))
 
-    data class Parsed(val cmd: Int, val key: Int, val payload: ByteArray, val raw: ByteArray)
+    data class Parsed(val cmd: Int, val key: Int, val payload: ByteArray, val raw: ByteArray, val status: Int = 0, val index: Int = 0)
     fun parse(frame: ByteArray): Parsed? {
         if (frame.size < 10 || frame[0] != 0xBB.toByte()) return null
         val n = (frame[4].toInt() and 255) or ((frame[5].toInt() and 255) shl 8)
         if (n + 8 != frame.size || crc16(frame, frame.size - 2) != ((frame[frame.size-2].toInt() and 255) or ((frame[frame.size-1].toInt() and 255) shl 8))) return null
-        return Parsed(frame[6].toInt() and 255, frame[7].toInt() and 255, frame.copyOfRange(8, frame.size - 2), frame)
+        val status = frame[1].toInt() and 255
+        val index = (frame[2].toInt() and 255) or ((frame[3].toInt() and 255) shl 8)
+        return Parsed(frame[6].toInt() and 255, frame[7].toInt() and 255, frame.copyOfRange(8, frame.size - 2), frame, status, index)
     }
     fun u16(a: ByteArray, i: Int) = (a[i].toInt() and 255) or ((a[i+1].toInt() and 255) shl 8)
     fun i16(a: ByteArray, i: Int) = u16(a, i).let { if (it and 0x8000 != 0) it - 65536 else it }
