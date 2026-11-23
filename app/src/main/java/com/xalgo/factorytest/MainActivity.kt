@@ -47,7 +47,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var deviceNameFilter = ""
     private var factoryMode = false
     private var activeTile = ""
-    private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
+    private var speakerStage = 0 // 1: waiting for right confirmation, 2: waiting for left confirmation
     private var speakerDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
     private var dmicEnergyDialog: AlertDialog? = null
@@ -470,11 +470,11 @@ class MainActivity : Activity(), BleTransport.Listener {
         (actual.equals(expectedVersion, ignoreCase = true)) to "期望 $expectedVersion，实际 $actual"
     }
     private fun speakerStep(channel: Int): TestStep = step(
-        if (channel == 1) "喇叭左" else "喇叭右",
+        if (channel == 1) "喇叭右" else "喇叭左",
         FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(channel.toByte())),
         0xFF,
         FactoryProtocol.KEY_SPEAKER
-    ) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "${if (channel == 1) "左" else "右"}喇叭响应" }
+    ) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "${if (channel == 1) "右" else "左"}喇叭响应" }
 
     private fun startSpeakerTest() {
         speakerStage = 1
@@ -483,14 +483,14 @@ class MainActivity : Activity(), BleTransport.Listener {
         current = s
         testing = true
         setTile("喇叭", 0xFFFFE082.toInt())
-        result.text = "测试中：喇叭（左）"
-        append("TX 喇叭左: ${FactoryProtocol.hex(s.cmd)}")
+        result.text = "测试中：喇叭（右）"
+        append("TX 喇叭右: ${FactoryProtocol.hex(s.cmd)}")
         if (!ble.send(s.cmd)) finishStep(false, "BLE 写入失败")
-        else handler.postDelayed({ if (testing && current === s) finishStep(false, "等待左喇叭响应超时") }, s.timeout)
+        else handler.postDelayed({ if (testing && current === s) finishStep(false, "等待右喇叭响应超时") }, s.timeout)
     }
 
     private fun showSpeakerPrompt(channel: Int) {
-        val side = if (channel == 1) "左" else "右"
+        val side = if (channel == 1) "右" else "左"
         speakerDialog = AlertDialog.Builder(this)
             .setTitle("喇叭测试")
             .setMessage("请确认${side}喇叭有声音")
@@ -500,10 +500,10 @@ class MainActivity : Activity(), BleTransport.Listener {
                     speakerStage = 2
                     val next = speakerStep(2)
                     current = next
-                    result.text = "测试中：喇叭（右）"
-                    append("左喇叭有声音，TX 喇叭右: ${FactoryProtocol.hex(next.cmd)}")
-                    if (!ble.send(next.cmd)) finishStep(false, "右喇叭指令发送失败")
-                    else handler.postDelayed({ if (testing && current === next) finishStep(false, "等待右喇叭响应超时") }, next.timeout)
+                    result.text = "测试中：喇叭（左）"
+                    append("右喇叭有声音，TX 喇叭左: ${FactoryProtocol.hex(next.cmd)}")
+                    if (!ble.send(next.cmd)) finishStep(false, "左喇叭指令发送失败")
+                    else handler.postDelayed({ if (testing && current === next) finishStep(false, "等待左喇叭响应超时") }, next.timeout)
                 } else {
                     finishSpeaker(true, "左右喇叭均有声音")
                 }
@@ -713,7 +713,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         "G-sensor" -> gsensor()
         "NAND" -> generic(name, 0x0D)
         "VAD" -> generic(name, FactoryProtocol.KEY_VAD)
-        "喇叭" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" }
+        "喇叭" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "右喇叭响应" }
         "BioAFE" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} status=${p.payload.getOrNull(1)?.toInt()}" }
         "AFE 佩戴" -> step(name, FactoryProtocol.queryWear(), 0x03, 0x09, 3000) { p -> parseWear(p) }
         "重启" -> step(name, FactoryProtocol.devicePower(2), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 2000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "重启指令已接受" }
@@ -1342,7 +1342,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             finishElectrodeNoise(false, "原始波形人工确认不通过")
         }
     }
-    private fun battery():TestStep=step("电池",FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),0xFF,FactoryProtocol.KEY_BATTERY){p->if(p.payload.size<6)false to "响应长度不足" else {val l=FactoryProtocol.u16(p.payload,1);val r=FactoryProtocol.u16(p.payload,4);(l in batteryMin..batteryMax&&r in batteryMin..batteryMax) to "左 ${l}mV / 右 ${r}mV"}}
+    private fun battery():TestStep=step("电池",FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),0xFF,FactoryProtocol.KEY_BATTERY){p->if(p.payload.size<6)false to "响应长度不足" else {val right=FactoryProtocol.u16(p.payload,1);val left=FactoryProtocol.u16(p.payload,4);(right in batteryMin..batteryMax&&left in batteryMin..batteryMax) to "右 ${right}mV / 左 ${left}mV"}}
     private fun charge():TestStep=step("充电",FactoryProtocol.command(FactoryProtocol.KEY_CHARGE),0xFF,FactoryProtocol.KEY_CHARGE){p->if(p.payload.size<5)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1&&p.payload[2].toInt()!=0;ok to "状态=${p.payload[2].toInt()} 电流=${FactoryProtocol.u16(p.payload,3)}mA"}}
     private fun gsensor():TestStep=step("G-sensor",FactoryProtocol.command(FactoryProtocol.KEY_GSENSOR),0xFF,FactoryProtocol.KEY_GSENSOR){p->if(p.payload.size<8)false to "响应长度不足" else {val x=FactoryProtocol.i16(p.payload,2);val y=FactoryProtocol.i16(p.payload,4);val z=FactoryProtocol.i16(p.payload,6);(x in accXMin..accXMax&&y in accYMin..accYMax&&z in accZMin..accZMax) to "ACC $x,$y,$z"}}
     private fun temp():TestStep=step("温度",FactoryProtocol.command(FactoryProtocol.KEY_TEMP),0xFF,FactoryProtocol.KEY_TEMP){p->if(p.payload.size<4)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1;val v=FactoryProtocol.u16(p.payload,2)/100.0;ok to "%.2f °C".format(Locale.US,v)}}
@@ -1365,7 +1365,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["VAD"]!!.isChecked) queue.add(generic("VAD", FactoryProtocol.KEY_VAD))
         if (checks["PPG"]!!.isChecked) queue.add(generic("PPG", FactoryProtocol.KEY_PPG))
         if (checks["马达"]!!.isChecked) queue.add(generic("马达", 0x0C))
-        if (checks["喇叭"]!!.isChecked) queue.add(step("喇叭", FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" })
+        if (checks["喇叭"]!!.isChecked) queue.add(step("喇叭", FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "右喇叭响应" })
         if (checks["BioAFE 状态"]!!.isChecked) queue.add(step("BioAFE 状态", FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} ic_status=${p.payload.getOrNull(1)?.toInt()}" })
         if (checks["AFE 佩戴"]!!.isChecked) {
             queue.add(step("启动 AFE 佩戴检测", FactoryProtocol.streamStart(), 0x05, 0x02) { true to "已启动，等待佩戴状态" })
@@ -1440,7 +1440,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (c.name == "喇叭左" || c.name == "喇叭右") {
             if (pass) {
                 current = null
-                showSpeakerPrompt(if (c.name == "喇叭左") 1 else 2)
+                showSpeakerPrompt(if (c.name == "喇叭右") 1 else 2)
             } else {
                 finishSpeaker(false, value)
             }
@@ -1567,31 +1567,4 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
     override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
