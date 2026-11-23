@@ -16,6 +16,11 @@ object FactoryProtocol {
     const val CMD_DEVICE = 0x05
     const val KEY_DEVICE_STATUS = 0x01
     const val CMD_GET = 0x03
+    const val CMD_SET = 0x02
+    const val KEY_SYS_WORK = 0x08
+    const val KEY_AUDIO_STREAM_PLAY = 0x09
+    const val SYS_WORK_PLAY_MEETING = 5
+    const val SYS_WORK_STOP = 7
     const val KEY_MODE = 0x01
     const val KEY_VERSION = 0x02
     const val KEY_BLE_NON_SIGNALING = 0x07
@@ -65,6 +70,8 @@ object FactoryProtocol {
     fun devicePower(mode: Int) = frame(CMD_DEVICE, KEY_DEVICE_STATUS, byteArrayOf(mode.toByte()))
     fun fileSearch(type: Int = 1, page: Int = 1) = frame(CMD_FILE, KEY_FILE_SEARCH, byteArrayOf(type.toByte(), page.toByte(), (page ushr 8).toByte()))
     fun fileRead(path: String) = frame(CMD_FILE, KEY_FILE_READ, path.toByteArray(Charsets.UTF_8) + byteArrayOf(0))
+    fun sysWork(mode: Int, status: Int = 1) = frame(CMD_SET, KEY_SYS_WORK, byteArrayOf(mode.toByte(), status.toByte()))
+    fun audioStream(payload: ByteArray) = frame(CMD_SET, KEY_AUDIO_STREAM_PLAY, payload)
 
     data class Parsed(val cmd: Int, val key: Int, val payload: ByteArray, val raw: ByteArray, val status: Int = 0, val index: Int = 0)
     fun parse(frame: ByteArray): Parsed? {

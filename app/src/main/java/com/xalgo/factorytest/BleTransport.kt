@@ -28,9 +28,12 @@ class BleTransport(private val context: Context, private val listener: Listener)
     private var fileNotify: BluetoothGattCharacteristic? = null
     private var audioNotify: BluetoothGattCharacteristic? = null
     private var pendingNotifications = 0
+    @Volatile private var writeChunkSize = 20
+    private var mtuNegotiating = false
+    private var servicesConfigured = false
     private val parser = FrameParser({ listener.frame(it) }, { listener.error("CRC校验失败") })
     private val stop = Runnable { stopScan() }
-    private data class PendingWrite(val bytes: ByteArray, val callback: ((Boolean) -> Unit)?)
+    private data class PendingWrite(val bytes: ByteArray, val callback: ((Boolean) -> Unit)?, var offset: Int = 0)
     private val writes = ArrayDeque<PendingWrite>()
     private var writing: PendingWrite? = null
     private val writeTimeout = Runnable {
@@ -93,6 +96,9 @@ class BleTransport(private val context: Context, private val listener: Listener)
     @SuppressLint("MissingPermission") fun disconnect() { stopScan(); close(); listener.status("已断开", false) }
     @SuppressLint("MissingPermission") private fun close() {
         ready = false
+        writeChunkSize = 20
+        mtuNegotiating = false
+        servicesConfigured = false
         gatt?.close(); gatt=null; write=null; fileNotify=null; audioNotify=null; pendingNotifications=0; parser.reset()
         handler.removeCallbacks(writeTimeout)
         val pending = listOfNotNull(writing) + writes.toList()
@@ -105,18 +111,23 @@ class BleTransport(private val context: Context, private val listener: Listener)
         pumpWrites()
         return true
     }
+
+    /** Maximum value bytes that fit in one ATT characteristic write. */
+    fun maxWritePayload(): Int = writeChunkSize
     @SuppressLint("MissingPermission") private fun pumpWrites() {
         if (writing != null || writes.isEmpty()) return
         val next = writes.removeFirst()
         writing = next
         val g = gatt
         val c = write
+        val chunkEnd = minOf(next.offset + writeChunkSize, next.bytes.size)
+        val chunk = next.bytes.copyOfRange(next.offset, chunkEnd)
         val accepted = try {
             if (g == null || c == null) false
             else {
                 c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, next.bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
-                else { c.value = next.bytes; g.writeCharacteristic(c) }
+                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                else { c.value = chunk; g.writeCharacteristic(c) }
             }
         } catch (_: Exception) { false }
         if (accepted) handler.postDelayed(writeTimeout, 3000)
@@ -125,12 +136,21 @@ class BleTransport(private val context: Context, private val listener: Listener)
     private fun completeWrite(success: Boolean) {
         val sent = writing ?: return
         handler.removeCallbacks(writeTimeout)
+        if (success && sent.offset + writeChunkSize < sent.bytes.size) {
+            sent.offset = minOf(sent.offset + writeChunkSize, sent.bytes.size)
+            writing = null
+            writes.addFirst(sent)
+            pumpWrites()
+            return
+        }
         writing = null
         if (!success && sent.callback == null) listener.error("BLE 写入失败")
         sent.callback?.invoke(success)
         pumpWrites()
     }
     @SuppressLint("MissingPermission") private fun setup(g: BluetoothGatt) {
+        if (servicesConfigured) return
+        servicesConfigured = true
         val service = g.getService(UUID.fromString(FactoryProtocol.SERVICE_UUID))
         write = service?.getCharacteristic(UUID.fromString(FactoryProtocol.WRITE_UUID))
         val notify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.NOTIFY_UUID))
@@ -187,7 +207,17 @@ class BleTransport(private val context: Context, private val listener: Listener)
         override fun onServicesDiscovered(g: BluetoothGatt, s: Int) {
             handler.post {
                 if (g !== gatt) return@post
-                if (s == BluetoothGatt.GATT_SUCCESS) setup(g) else connectionFailed("服务发现失败: $s")
+                if (s != BluetoothGatt.GATT_SUCCESS) { connectionFailed("服务发现失败: $s"); return@post }
+                mtuNegotiating = try { g.requestMtu(247) } catch (_: Exception) { false }
+                if (!mtuNegotiating) setup(g)
+            }
+        }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            handler.post {
+                if (g !== gatt || !mtuNegotiating) return@post
+                mtuNegotiating = false
+                if (status == BluetoothGatt.GATT_SUCCESS) writeChunkSize = (mtu - 3).coerceAtLeast(20)
+                setup(g)
             }
         }
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {

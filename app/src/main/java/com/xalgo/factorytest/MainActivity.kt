@@ -21,6 +21,7 @@ import android.app.Activity
 import android.os.Environment
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FileInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import java.util.Locale
@@ -92,6 +93,46 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var opsTempFile: File? = null
     private var opsOutput: FileOutputStream? = null
     private var opsStartedAtMs = 0L
+    private var meetingDialogMode = false
+    private var meetingPlaybackRequested = false
+    private var meetingPlaying = false
+    private var meetingLive = false
+    private var meetingBlePackets = 0L
+    private var meetingBleBytes = 0L
+    private var meetingOpusFrames = 0L
+    private var meetingPlayer: MeetingOpusPlayer? = null
+    private var translationSender: TranslationOpusSender? = null
+    private var translationMode = false
+    private var translationStarting = false
+    private val translationStartRunnable = Runnable {
+        if (!translationMode || !connected) return@Runnable
+        translationStarting = false
+        result.text = "翻译模式：开始发送 Opus…"
+        if (translationSender?.start() != true) {
+            translationMode = false
+            setTile("翻译模式", 0xFFFFCDD2.toInt())
+        }
+    }
+    private val meetingOpusParser = MeetingOpusParser({ packet ->
+        meetingOpusFrames++
+        meetingPlayer?.push(packet)
+        if (meetingOpusFrames == 1L || meetingOpusFrames % 20L == 0L) {
+            result.text = "会议纪要播放中：已收 ${meetingOpusFrames} 帧 / ${meetingBleBytes} B"
+            append("5453 Opus 帧 ${meetingOpusFrames}，长度 ${packet.size} B，累计 ${meetingBlePackets} 包 / ${meetingBleBytes} B")
+        }
+    }, { headerLen ->
+        if (meetingOpusFrames == 0L || meetingOpusFrames % 100L == 0L) append("5453 识别到 ${headerLen} 字节 Opus 头")
+    })
+    private val meetingNoDataTimeout = Runnable {
+        if (meetingLive && meetingBlePackets == 0L) {
+            append("会议纪要：启动后 3 秒仍未收到 5453 数据流，请检查眼镜固件是否已烧录实时推流版本")
+            result.text = "会议纪要：未收到 5453 数据"
+        }
+    }
+    private var meetingAwaitingAck = false
+    private var meetingInput: FileInputStream? = null
+    private var meetingFile: File? = null
+    private var meetingFrames = 0
     private val opsTimeout = Runnable { if (opsReceiving) finishOps(false, "OPS 文件传输超时") }
     private val opsSpeedTicker = object : Runnable {
         override fun run() {
@@ -182,7 +223,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         val tip = tv("先点击进入产测，再点击功能方块测试", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
         root.addView(tip)
         val grid = GridLayout(this).apply { columnCount = 4; rowCount = 4; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "AFE 佩戴", "重启", "关机")
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "重启", "关机")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
@@ -385,6 +426,14 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun onTileClicked(name: String) {
         if (testing) return
         if (name == "OPS音频") { showOpsDialog(); return }
+        if (name == "会议纪要") {
+            if (meetingLive) stopMeetingLive("用户停止会议纪要播放") else startMeetingLive()
+            return
+        }
+        if (name == "翻译模式") {
+            if (translationMode) stopTranslationMode("用户停止翻译模式") else startTranslationMode()
+            return
+        }
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
         if (!factoryMode) { Toast.makeText(this, "请先点击进入产测", Toast.LENGTH_SHORT).show(); return }
         if (testing) return
@@ -685,6 +734,9 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (!connected && electrodeNoiseActive) finishElectrodeNoise(false, "BLE 已断开")
             if (!connected && micPerfActive) finishMicPerformance(false, "BLE 已断开")
             if (!connected && opsReceiving) finishOps(false, "BLE 已断开，OPS 传输中止")
+            if (!connected && meetingInput != null) finishMeeting(false, "BLE 已断开，会议纪要播放中止")
+            if (!connected && meetingLive) stopMeetingLive("BLE 已断开，会议纪要实时播放中止")
+            if (!connected && translationMode) stopTranslationMode("BLE 已断开，翻译模式中止")
             status.text="状态：$s"
             scanStatus?.text = s
             status.setTextColor(if (connected) 0xFF1B5E20.toInt() else Color.BLACK)
@@ -718,10 +770,33 @@ class MainActivity : Activity(), BleTransport.Listener {
     override fun error(s:String){append("错误：$s");runOnUiThread{scanStatus?.text=s;Toast.makeText(this,s,Toast.LENGTH_SHORT).show()}}
     override fun audio(data: ByteArray) {
         if (micPerfActive) micPerfParser.feed(data)
+        if (meetingLive) {
+            meetingBlePackets++
+            meetingBleBytes += data.size
+            if (meetingBlePackets == 1L) append("收到 5453 数据：${data.size} B")
+            meetingOpusParser.feed(data)
+        }
     }
     override fun frame(p: FactoryProtocol.Parsed) {
         runOnUiThread {
             if (handleOpsFrame(p)) return@runOnUiThread
+            if (translationMode && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
+                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
+                translationSender?.onDeviceAck(ok)
+                if (!ok) result.text = "翻译模式：设备拒绝 Opus 数据"
+                return@runOnUiThread
+            }
+            if (translationStarting && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_SYS_WORK) {
+                append("RX 翻译模式业务返回：${FactoryProtocol.hex(p.payload)}（忽略业务返回码）")
+                return@runOnUiThread
+            }
+            if (meetingPlaying && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
+                meetingAwaitingAck = false
+                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
+                if (!ok) finishMeeting(false, "眼镜拒绝 Opus 帧 ${meetingFrames}")
+                else sendNextMeetingFrame()
+                return@runOnUiThread
+            }
             if (micPerfActive && p.cmd == FactoryProtocol.CMD_FACTORY && p.key == FactoryProtocol.KEY_MIC_RAW) {
                 val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
                 if (micPerfAwaitingAck) {
@@ -749,15 +824,90 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
     }
 
-    private fun showOpsDialog() {
+    private fun showMeetingDialog() { showOpsDialogInternal(true) }
+    private fun startMeetingLive() {
         if (!connected) { error("请先连接设备"); return }
+        meetingOpusParser.reset()
+        meetingBlePackets = 0L
+        meetingBleBytes = 0L
+        meetingOpusFrames = 0L
+        meetingPlayer?.stop()
+        meetingPlayer = MeetingOpusPlayer(
+            onError = { message -> runOnUiThread { append(message); result.text = message } },
+            onStats = { message -> runOnUiThread { append("会议纪要：$message") } }
+        ).also { it.start() }
+        meetingLive = true
+        result.text = "会议纪要实时接收中…"
+        setTile("会议纪要", 0xFFFFE082.toInt())
+        append("会议纪要：启动眼镜实时 Opus 推流，手机端解码播放")
+        handler.removeCallbacks(meetingNoDataTimeout)
+        handler.postDelayed(meetingNoDataTimeout, 3000L)
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 1))) {
+            stopMeetingLive("会议纪要启动指令发送失败")
+        }
+    }
+    private fun stopMeetingLive(message: String) {
+        if (!meetingLive) return
+        meetingLive = false
+        handler.removeCallbacks(meetingNoDataTimeout)
+        meetingOpusParser.reset()
+        meetingPlayer?.stopAndPlay()
+        meetingPlayer = null
+        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        result.text = "会议纪要已停止"
+        setTile("会议纪要", 0xFFC8E6C9.toInt())
+        append("$message；5453 收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已实时解码播放 ${meetingOpusFrames} 帧")
+    }
+    private fun startTranslationMode() {
+        if (!connected) { error("请先连接设备"); return }
+        if (meetingLive) stopMeetingLive("切换到翻译模式")
+        translationSender?.stop()
+        translationSender = TranslationOpusSender(this, ble) { message ->
+            runOnUiThread {
+                append(message)
+                if (translationMode) result.text = message
+            }
+        }
+        translationMode = true
+        translationStarting = true
+        setTile("翻译模式", 0xFFFFE082.toInt())
+        result.text = "翻译模式：已开启，1 秒后发送 Opus…"
+        append("TX 翻译模式业务设置：CMD=02 KEY=08 Mode=02 Status=01")
+        if (!ble.send(FactoryProtocol.sysWork(2, 1))) {
+            translationStarting = false
+            translationMode = false
+            setTile("翻译模式", 0xFFFFCDD2.toInt())
+            return
+        }
+        handler.removeCallbacks(translationStartRunnable)
+        handler.postDelayed(translationStartRunnable, 1000L)
+    }
+    private fun stopTranslationMode(message: String) {
+        if (!translationMode && translationSender == null) return
+        if (translationMode && connected) {
+            ble.send(FactoryProtocol.sysWork(2, 0))
+            append("TX 翻译模式业务关闭：CMD=02 KEY=08 Mode=02 Status=00")
+        }
+        translationMode = false
+        translationStarting = false
+        handler.removeCallbacks(translationStartRunnable)
+        translationSender?.stop()
+        translationSender = null
+        result.text = "翻译模式已停止"
+        setTile("翻译模式", 0xFFC8E6C9.toInt())
+        append(message)
+    }
+    private fun showOpsDialog() { showOpsDialogInternal(false) }
+    private fun showOpsDialogInternal(meeting: Boolean) {
+        if (!connected) { error("请先连接设备"); return }
+        meetingDialogMode = meeting
         if (opsDialog?.isShowing == true) { requestOpsFiles(); return }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(4)) }
         opsStatus = tv("正在查询眼镜内的 .ops 文件…", 13f).apply { setTextColor(Color.BLACK) }
         opsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(opsStatus)
         box.addView(ScrollView(this).apply { addView(opsList) }, LinearLayout.LayoutParams(-1, dp(300)))
-        opsDialog = AlertDialog.Builder(this).setTitle("OPS 音频传输测试").setView(box)
+        opsDialog = AlertDialog.Builder(this).setTitle(if (meeting) "会议纪要（Opus 播放）" else "OPS 音频传输测试").setView(box)
             .setPositiveButton("刷新", null).setNegativeButton("关闭", null).create()
         opsDialog?.setOnDismissListener { opsDialog = null; opsList = null; opsStatus = null }
         opsDialog?.show()
@@ -785,14 +935,15 @@ class MainActivity : Activity(), BleTransport.Listener {
         opsStatus?.text = "找到 ${opsFiles.size} 个 .ops 文件（传输完成后固件会删除源文件）"
         opsFiles.forEach { file ->
             val name = file.path.substringAfterLast('/').ifBlank { file.path }
-            list.addView(button("$name\n${file.size} B") { startOpsDownload(file) }.apply {
+            list.addView(button("$name\n${file.size} B") { startOpsDownload(file, meetingDialogMode) }.apply {
                 isAllCaps = false; setTextColor(Color.BLACK)
             })
         }
     }
 
-    private fun startOpsDownload(file: OpsFile) {
+    private fun startOpsDownload(file: OpsFile, meeting: Boolean = false) {
         if (opsReceiving) return
+        meetingPlaybackRequested = meeting
         opsReceiving = true
         opsPath = file.path
         opsName = file.path.substringAfterLast('/').ifBlank { "audio.ops" }
@@ -813,7 +964,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         opsDialog?.dismiss()
         result.text = "OPS 传输中：0 / ${opsExpected} B"
-        setTile("OPS音频", 0xFFFFE082.toInt())
+        setTile(if (meeting) "会议纪要" else "OPS音频", 0xFFFFE082.toInt())
         append("开始接收 $opsPath，大小 ${opsExpected} B")
         handler.removeCallbacks(opsTimeout)
         handler.postDelayed(opsTimeout, 15000)
@@ -904,8 +1055,8 @@ class MainActivity : Activity(), BleTransport.Listener {
             } catch (e: Exception) {
                 temp?.delete()
                 append("OPS 保存失败：${e.message}")
-                result.text = "结果：OPS 音频 FAIL"
-                setTile("OPS音频", 0xFFFFCDD2.toInt())
+                result.text = if (meetingPlaybackRequested) "结果：会议纪要 FAIL" else "结果：OPS 音频 FAIL"
+                setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", 0xFFFFCDD2.toInt())
                 return
             }
             val elapsedMs = if (opsStartedAtMs > 0L) {
@@ -915,13 +1066,67 @@ class MainActivity : Activity(), BleTransport.Listener {
             val elapsedText = String.format(Locale.US, "%.2f s", elapsedMs / 1000.0)
             append("$message，已保存 ${out.absolutePath}，文件接收用时 $elapsedText，平均速度 ${formatSpeed(averageBytesPerSecond)}")
             result.text = "结果：OPS 音频 PASS（${opsReceived} B，${formatSpeed(averageBytesPerSecond)}，用时 $elapsedText）"
-            setTile("OPS音频", 0xFFC8E6C9.toInt())
+            setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", 0xFFC8E6C9.toInt())
+            if (meetingPlaybackRequested) startMeetingPlayback(out)
         } else {
             temp?.delete()
             append("$message，已接收 $opsReceived / $opsExpected B")
-            result.text = "结果：OPS 音频 FAIL"
-            setTile("OPS音频", 0xFFFFCDD2.toInt())
+            result.text = if (meetingPlaybackRequested) "结果：会议纪要 FAIL" else "结果：OPS 音频 FAIL"
+            setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", 0xFFFFCDD2.toInt())
         }
+    }
+    private fun startMeetingPlayback(file: File) {
+        meetingFile = file
+        meetingFrames = 0
+        meetingPlaying = false
+        try { meetingInput?.close(); meetingInput = FileInputStream(file) }
+        catch (e: Exception) { finishMeeting(false, "会议纪要文件打开失败：${e.message}"); return }
+        result.text = "会议纪要准备播放：${file.name}"
+        append("会议纪要：启动眼镜端 Opus 播放 ${file.absolutePath}")
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 1), { ok ->
+                if (ok) sendNextMeetingFrame() else finishMeeting(false, "会议模式启动写入失败")
+            })) {
+            finishMeeting(false, "会议模式启动写入失败")
+        }
+    }
+    private fun sendNextMeetingFrame() {
+        val input = meetingInput ?: return
+        val header = ByteArray(2)
+        try {
+            val first = input.read(header)
+            if (first < 0) { stopMeetingPlayback(true, "会议纪要播放完成"); return }
+            if (first != 2) { finishMeeting(false, "Opus 帧长度头不完整"); return }
+            val len = (header[0].toInt() and 255) or ((header[1].toInt() and 255) shl 8)
+            if (len <= 0 || len > 1500) { finishMeeting(false, "Opus 帧长度异常：${len} B"); return }
+            val opus = ByteArray(len)
+            var off = 0
+            while (off < len) { val n = input.read(opus, off, len - off); if (n <= 0) { finishMeeting(false, "Opus 帧数据不完整"); return }; off += n }
+            val payload = ByteArray(len + 2)
+            header.copyInto(payload, 0); opus.copyInto(payload, 2)
+            meetingPlaying = true; meetingFrames++
+            meetingAwaitingAck = true
+            if (!ble.send(FactoryProtocol.audioStream(payload), { ok ->
+                    if (!ok) finishMeeting(false, "Opus 播放写入失败")
+                })) { meetingAwaitingAck = false; finishMeeting(false, "Opus 播放写入失败"); return }
+            result.text = "会议纪要播放中：第 $meetingFrames 帧"
+        } catch (e: Exception) { finishMeeting(false, "Opus 播放读取失败：${e.message}") }
+    }
+    private fun finishMeeting(pass: Boolean, message: String) {
+        val shouldStop = meetingInput != null || meetingPlaying
+        try { meetingInput?.close() } catch (_: Exception) { }
+        meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
+        if (shouldStop) ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        result.text = if (pass) message else "结果：会议纪要 FAIL"
+        setTile("会议纪要", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        append(message)
+    }
+    private fun stopMeetingPlayback(completed: Boolean, message: String) {
+        try { meetingInput?.close() } catch (_: Exception) { }
+        meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
+        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        result.text = if (completed) "结果：会议纪要 PASS（$meetingFrames 帧）" else "结果：会议纪要 FAIL"
+        setTile("会议纪要", if (completed) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        append(message)
     }
     private fun formatSpeed(bytesPerSecond: Double): String {
         return if (bytesPerSecond >= 1024.0 * 1024.0) {
@@ -1360,7 +1565,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         frame.addView(marker, lp)
     }
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
 
 
