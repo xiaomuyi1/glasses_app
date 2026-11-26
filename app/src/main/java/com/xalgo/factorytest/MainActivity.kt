@@ -25,6 +25,7 @@ import java.io.FileInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import java.util.Locale
+import java.util.Calendar
 
 class MainActivity : Activity(), BleTransport.Listener {
     private lateinit var ble: BleTransport
@@ -47,7 +48,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var deviceNameFilter = ""
     private var factoryMode = false
     private var activeTile = ""
-    private var speakerStage = 0 // 1: waiting for right confirmation, 2: waiting for left confirmation
+    private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
     private var speakerDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
     private var dmicEnergyDialog: AlertDialog? = null
@@ -220,10 +221,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         root.addView(connectedDevice, LinearLayout.LayoutParams(-1, -2))
         root.addView(button("参数设置") { showParameterDialog() }, LinearLayout.LayoutParams(-1, dp(44)))
 
-        val tip = tv("先点击进入产测，再点击功能方块测试", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
+        val tip = tv("重启、关机、恢复出厂、设置时间、工作状态及会议/翻译模式无需进入产测", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
         root.addView(tip)
-        val grid = GridLayout(this).apply { columnCount = 4; rowCount = 4; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "重启", "关机")
+        val grid = GridLayout(this).apply { columnCount = 4; rowCount = 6; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
@@ -435,7 +436,12 @@ class MainActivity : Activity(), BleTransport.Listener {
             return
         }
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
-        if (!factoryMode) { Toast.makeText(this, "请先点击进入产测", Toast.LENGTH_SHORT).show(); return }
+        if (name == "恢复出厂") { confirmRestoreFactory(); return }
+        if (name == "设置时间") { showSetTimeDialog(); return }
+        if (!factoryMode && name != "工作状态" && name != "重启" && name != "关机") {
+            Toast.makeText(this, "请先点击进入产测", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (testing) return
         if (name == "喇叭") { startSpeakerTest(); return }
         if (name == "DMIC") { startDmicTest(); return }
@@ -444,13 +450,145 @@ class MainActivity : Activity(), BleTransport.Listener {
         val step = tileStep(name) ?: return
         activeTile = name; setTile(name, 0xFFFFE082.toInt()); testing = true; current = step; result.text = "测试中：$name"
         append("TX $name: ${FactoryProtocol.hex(step.cmd)}")
-        if (name == "重启" || name == "关机") {
+        if (name == "重启" || name == "关机" || name == "恢复出厂") {
             if (ble.send(step.cmd)) finishStep(true, "${name}指令已发送")
             else finishStep(false, "BLE 写入失败")
             return
         }
         if (!ble.send(step.cmd)) finishStep(false, "BLE 写入失败")
         else handler.postDelayed({ if (testing && current === step) finishStep(false, "等待响应超时") }, step.timeout)
+    }
+    private fun confirmRestoreFactory() {
+        AlertDialog.Builder(this)
+            .setTitle("恢复出厂")
+            .setMessage("将删除设备的绑定信息、设置和测试数据，确定继续吗？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定") { _, _ -> sendRestoreFactory() }
+            .show()
+    }
+    private fun showSetTimeDialog() {
+        val now = Calendar.getInstance()
+        val fields = LinkedHashMap<String, EditText>()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        fun row(label: String, value: String) {
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            line.addView(TextView(this).apply { text = label; setTextColor(Color.BLACK); textSize = 13f }, LinearLayout.LayoutParams(dp(90), dp(44)))
+            val input = EditText(this).apply {
+                setText(value); setTextColor(Color.BLACK); textSize = 14f; setSelectAllOnFocus(true); isSingleLine = true
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+            }
+            fields[label] = input
+            line.addView(input, LinearLayout.LayoutParams(0, dp(44), 1f))
+            box.addView(line)
+        }
+        val zoneQuarterHours = (java.util.TimeZone.getDefault().getOffset(now.timeInMillis) / (15 * 60 * 1000))
+        row("年 (2000+)", now.get(Calendar.YEAR).toString())
+        row("月 (1-12)", (now.get(Calendar.MONTH) + 1).toString())
+        row("日 (1-31)", now.get(Calendar.DAY_OF_MONTH).toString())
+        row("时 (0-23)", now.get(Calendar.HOUR_OF_DAY).toString())
+        row("分 (0-59)", now.get(Calendar.MINUTE).toString())
+        row("秒 (0-59)", now.get(Calendar.SECOND).toString())
+        row("时区 (-48..48)", zoneQuarterHours.toString())
+        AlertDialog.Builder(this)
+            .setTitle("设置时间")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("取消", null)
+            .setPositiveButton("发送", null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        fun value(label: String) = fields[label]?.text?.toString()?.trim()?.toIntOrNull()
+                        val year = value("年 (2000+)")
+                        val month = value("月 (1-12)")
+                        val day = value("日 (1-31)")
+                        val hour = value("时 (0-23)")
+                        val minute = value("分 (0-59)")
+                        val second = value("秒 (0-59)")
+                        val zone = value("时区 (-48..48)")
+                        if (year == null || month == null || day == null || hour == null || minute == null || second == null || zone == null ||
+                            year < 2000 || month !in 1..12 || hour !in 0..23 || minute !in 0..59 || second !in 0..59 || zone !in -48..48) {
+                            Toast.makeText(this, "请检查时间范围", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        val calendar = Calendar.getInstance().apply {
+                            isLenient = false
+                            set(year, month - 1, day, hour, minute, second)
+                        }
+                        try {
+                            calendar.timeInMillis
+                        } catch (_: IllegalArgumentException) {
+                            Toast.makeText(this, "日期无效，请检查年月日", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        sendSetTime(year, month, day, hour, minute, second, calendar.get(Calendar.DAY_OF_WEEK) - 1, zone)
+                        dialog.dismiss()
+                    }
+                }
+            }.show()
+    }
+    private fun sendSetTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, week: Int, zone: Int) {
+        if (!connected || testing) return
+        val command = FactoryProtocol.setTime(year, month, day, hour, minute, second, week, zone)
+        val timeStep = step("设置时间", command, FactoryProtocol.CMD_SET, FactoryProtocol.KEY_TIME, 3000) { p ->
+            (p.payload.firstOrNull()?.toInt()?.and(255) == 0) to if (p.payload.firstOrNull()?.toInt()?.and(255) == 0) "时间设置成功" else "设备返回失败"
+        }
+        activeTile = "设置时间"
+        setTile(activeTile, 0xFFFFE082.toInt())
+        testing = true
+        current = timeStep
+        result.text = "正在设置时间…"
+        append("TX 设置时间: ${FactoryProtocol.hex(command)}")
+        if (!ble.send(command)) finishStep(false, "BLE 写入失败")
+        else handler.postDelayed({ if (testing && current === timeStep) finishStep(false, "等待响应超时") }, timeStep.timeout)
+    }
+    private fun showWorkStatusDialog(p: FactoryProtocol.Parsed) {
+        val payload = p.payload
+        val has = { index: Int -> index < payload.size }
+        val timestamp = if (payload.size >= 4) FactoryProtocol.u32(payload, 0) else 0L
+        val date = try {
+            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(java.util.Date(timestamp * 1000L))
+        } catch (_: Exception) { "未知" }
+        val dailyRecord = if (has(4)) payload[4].toInt() and 255 else null
+        val mode = if (has(5)) payload[5].toInt() and 255 else null
+        val recording = if (has(6)) payload[6].toInt() and 255 else null
+        val opusFile = if (has(7)) payload[7].toInt() and 255 else null
+        val busy = if (has(8)) payload[8].toInt() and 255 else null
+        val file = if (payload.size > 9) String(payload, 9, payload.size - 9, Charsets.US_ASCII).trimEnd('\u0000') else ""
+        val modeName = when (mode) {
+            0 -> "空闲"
+            1 -> "日常录音"
+            2 -> "翻译"
+            3 -> "音乐"
+            4 -> "Agent"
+            5 -> "会议纪要"
+            6 -> "随手小记"
+            else -> "未知($mode)"
+        }
+        val message = buildString {
+            append("Timestamp：${if (payload.size >= 4) "$date ($timestamp)" else "未提供"}\n")
+            append("日常录音：${dailyRecord?.let { if (it == 1) "开启" else "关闭($it)" } ?: "未提供"}\n")
+            append("工作模式：${if (mode == null) "未提供" else modeName}\n")
+            append("录音状态：${recording?.let { if (it == 1) "正在录音" else "未录音($it)" } ?: "未提供"}\n")
+            append("OPUS 文件：${opusFile?.let { if (it == 1) "已打开" else "未打开($it)" } ?: "未提供"}\n")
+            append("录音模块：${busy?.let { if (it == 1) "忙" else "空闲($it)" } ?: "未提供"}\n")
+            append("文件路径：${file.ifBlank { "无" }}")
+        }
+        AlertDialog.Builder(this).setTitle("工作状态").setMessage(message).setPositiveButton("确定", null).show()
+    }
+    private fun sendRestoreFactory() {
+        if (!connected || testing) return
+        val step = tileStep("恢复出厂") ?: return
+        activeTile = "恢复出厂"
+        setTile(activeTile, 0xFFFFE082.toInt())
+        testing = true
+        current = step
+        result.text = "正在恢复出厂…"
+        append("TX 恢复出厂: ${FactoryProtocol.hex(step.cmd)}")
+        if (ble.send(step.cmd)) finishStep(true, "恢复出厂指令已发送")
+        else finishStep(false, "BLE 写入失败")
     }
     private fun enterFactoryMode() {
         if (!connected) { error("请先连接设备"); return }
@@ -470,11 +608,11 @@ class MainActivity : Activity(), BleTransport.Listener {
         (actual.equals(expectedVersion, ignoreCase = true)) to "期望 $expectedVersion，实际 $actual"
     }
     private fun speakerStep(channel: Int): TestStep = step(
-        if (channel == 1) "喇叭右" else "喇叭左",
+        if (channel == 1) "喇叭左" else "喇叭右",
         FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(channel.toByte())),
         0xFF,
         FactoryProtocol.KEY_SPEAKER
-    ) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "${if (channel == 1) "右" else "左"}喇叭响应" }
+    ) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "${if (channel == 1) "左" else "右"}喇叭响应" }
 
     private fun startSpeakerTest() {
         speakerStage = 1
@@ -483,14 +621,14 @@ class MainActivity : Activity(), BleTransport.Listener {
         current = s
         testing = true
         setTile("喇叭", 0xFFFFE082.toInt())
-        result.text = "测试中：喇叭（右）"
-        append("TX 喇叭右: ${FactoryProtocol.hex(s.cmd)}")
+        result.text = "测试中：喇叭（左）"
+        append("TX 喇叭左: ${FactoryProtocol.hex(s.cmd)}")
         if (!ble.send(s.cmd)) finishStep(false, "BLE 写入失败")
-        else handler.postDelayed({ if (testing && current === s) finishStep(false, "等待右喇叭响应超时") }, s.timeout)
+        else handler.postDelayed({ if (testing && current === s) finishStep(false, "等待左喇叭响应超时") }, s.timeout)
     }
 
     private fun showSpeakerPrompt(channel: Int) {
-        val side = if (channel == 1) "右" else "左"
+        val side = if (channel == 1) "左" else "右"
         speakerDialog = AlertDialog.Builder(this)
             .setTitle("喇叭测试")
             .setMessage("请确认${side}喇叭有声音")
@@ -500,10 +638,10 @@ class MainActivity : Activity(), BleTransport.Listener {
                     speakerStage = 2
                     val next = speakerStep(2)
                     current = next
-                    result.text = "测试中：喇叭（左）"
-                    append("右喇叭有声音，TX 喇叭左: ${FactoryProtocol.hex(next.cmd)}")
-                    if (!ble.send(next.cmd)) finishStep(false, "左喇叭指令发送失败")
-                    else handler.postDelayed({ if (testing && current === next) finishStep(false, "等待左喇叭响应超时") }, next.timeout)
+                    result.text = "测试中：喇叭（右）"
+                    append("左喇叭有声音，TX 喇叭右: ${FactoryProtocol.hex(next.cmd)}")
+                    if (!ble.send(next.cmd)) finishStep(false, "右喇叭指令发送失败")
+                    else handler.postDelayed({ if (testing && current === next) finishStep(false, "等待右喇叭响应超时") }, next.timeout)
                 } else {
                     finishSpeaker(true, "左右喇叭均有声音")
                 }
@@ -713,11 +851,16 @@ class MainActivity : Activity(), BleTransport.Listener {
         "G-sensor" -> gsensor()
         "NAND" -> generic(name, 0x0D)
         "VAD" -> generic(name, FactoryProtocol.KEY_VAD)
-        "喇叭" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "右喇叭响应" }
+        "喇叭" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" }
         "BioAFE" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} status=${p.payload.getOrNull(1)?.toInt()}" }
         "AFE 佩戴" -> step(name, FactoryProtocol.queryWear(), 0x03, 0x09, 3000) { p -> parseWear(p) }
         "重启" -> step(name, FactoryProtocol.devicePower(2), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 2000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "重启指令已接受" }
         "关机" -> step(name, FactoryProtocol.devicePower(1), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 2000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "关机指令已接受" }
+        "恢复出厂" -> step(name, FactoryProtocol.restoreFactory(), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 3000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "恢复出厂指令已接受" }
+        "工作状态" -> step(name, FactoryProtocol.workStatus(), FactoryProtocol.CMD_FACTORY, FactoryProtocol.KEY_WORK_STATUS, 3000) { p ->
+            showWorkStatusDialog(p)
+            (p.payload.size >= 4) to if (p.payload.size >= 9) "工作状态已获取" else "工作状态返回 ${p.payload.size} B，部分字段缺失"
+        }
         else -> null
     }
     private fun requestBlePermissions(){ val p=if(Build.VERSION.SDK_INT>=31) arrayOf(Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION); if(p.any{checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED}) requestPermissions(p,10) }
@@ -762,6 +905,12 @@ class MainActivity : Activity(), BleTransport.Listener {
             list.forEach { d ->
                 container.addView(button("${d.name}\n${d.address}  RSSI ${d.rssi} dBm") {
                     selectedDevice = d
+                    // Stop discovery before starting GATT connection. This is
+                    // done immediately on the UI click so scan callbacks and
+                    // the connection flow cannot run concurrently.
+                    ble.stopScan()
+                    scanStatus?.text = "正在连接 ${d.address}…"
+                    scanDialog?.dismiss()
                     ble.connect(d.address)
                 }.apply { setTextColor(Color.BLACK); isAllCaps = false })
             }
@@ -1342,7 +1491,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             finishElectrodeNoise(false, "原始波形人工确认不通过")
         }
     }
-    private fun battery():TestStep=step("电池",FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),0xFF,FactoryProtocol.KEY_BATTERY){p->if(p.payload.size<6)false to "响应长度不足" else {val right=FactoryProtocol.u16(p.payload,1);val left=FactoryProtocol.u16(p.payload,4);(right in batteryMin..batteryMax&&left in batteryMin..batteryMax) to "右 ${right}mV / 左 ${left}mV"}}
+    private fun battery():TestStep=step("电池",FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),0xFF,FactoryProtocol.KEY_BATTERY){p->if(p.payload.size<6)false to "响应长度不足" else {val l=FactoryProtocol.u16(p.payload,1);val r=FactoryProtocol.u16(p.payload,4);(l in batteryMin..batteryMax&&r in batteryMin..batteryMax) to "左 ${l}mV / 右 ${r}mV"}}
     private fun charge():TestStep=step("充电",FactoryProtocol.command(FactoryProtocol.KEY_CHARGE),0xFF,FactoryProtocol.KEY_CHARGE){p->if(p.payload.size<5)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1&&p.payload[2].toInt()!=0;ok to "状态=${p.payload[2].toInt()} 电流=${FactoryProtocol.u16(p.payload,3)}mA"}}
     private fun gsensor():TestStep=step("G-sensor",FactoryProtocol.command(FactoryProtocol.KEY_GSENSOR),0xFF,FactoryProtocol.KEY_GSENSOR){p->if(p.payload.size<8)false to "响应长度不足" else {val x=FactoryProtocol.i16(p.payload,2);val y=FactoryProtocol.i16(p.payload,4);val z=FactoryProtocol.i16(p.payload,6);(x in accXMin..accXMax&&y in accYMin..accYMax&&z in accZMin..accZMax) to "ACC $x,$y,$z"}}
     private fun temp():TestStep=step("温度",FactoryProtocol.command(FactoryProtocol.KEY_TEMP),0xFF,FactoryProtocol.KEY_TEMP){p->if(p.payload.size<4)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1;val v=FactoryProtocol.u16(p.payload,2)/100.0;ok to "%.2f °C".format(Locale.US,v)}}
@@ -1365,7 +1514,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["VAD"]!!.isChecked) queue.add(generic("VAD", FactoryProtocol.KEY_VAD))
         if (checks["PPG"]!!.isChecked) queue.add(generic("PPG", FactoryProtocol.KEY_PPG))
         if (checks["马达"]!!.isChecked) queue.add(generic("马达", 0x0C))
-        if (checks["喇叭"]!!.isChecked) queue.add(step("喇叭", FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "右喇叭响应" })
+        if (checks["喇叭"]!!.isChecked) queue.add(step("喇叭", FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" })
         if (checks["BioAFE 状态"]!!.isChecked) queue.add(step("BioAFE 状态", FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} ic_status=${p.payload.getOrNull(1)?.toInt()}" })
         if (checks["AFE 佩戴"]!!.isChecked) {
             queue.add(step("启动 AFE 佩戴检测", FactoryProtocol.streamStart(), 0x05, 0x02) { true to "已启动，等待佩戴状态" })
@@ -1390,7 +1539,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         current = queue.removeFirst()
         val c = current!!
         append("TX ${c.name}: ${FactoryProtocol.hex(c.cmd)}")
-        if (c.name == "重启" || c.name == "关机") {
+        if (c.name == "重启" || c.name == "关机" || c.name == "恢复出厂") {
             if (ble.send(c.cmd)) finishStep(true, "${c.name}指令已发送")
             else finishStep(false, "BLE 写入失败")
             return
@@ -1440,7 +1589,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (c.name == "喇叭左" || c.name == "喇叭右") {
             if (pass) {
                 current = null
-                showSpeakerPrompt(if (c.name == "喇叭右") 1 else 2)
+                showSpeakerPrompt(if (c.name == "喇叭左") 1 else 2)
             } else {
                 finishSpeaker(false, value)
             }
@@ -1567,4 +1716,3 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
     override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
-

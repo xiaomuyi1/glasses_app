@@ -22,6 +22,8 @@ object FactoryProtocol {
     const val SYS_WORK_PLAY_MEETING = 5
     const val SYS_WORK_STOP = 7
     const val KEY_MODE = 0x01
+    const val KEY_TIME = 0x01
+    const val KEY_WORK_STATUS = 0x15
     const val KEY_VERSION = 0x02
     const val KEY_BLE_NON_SIGNALING = 0x07
     const val KEY_BATTERY = 0x08
@@ -68,6 +70,19 @@ object FactoryProtocol {
     fun micRawStart(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(1, mic.toByte()))
     fun micRawStop() = command(KEY_MIC_RAW, byteArrayOf(0, 0))
     fun devicePower(mode: Int) = frame(CMD_DEVICE, KEY_DEVICE_STATUS, byteArrayOf(mode.toByte()))
+    /** Restore device settings to factory defaults (CMD=0x05, KEY=0x01, mode=0x04). */
+    fun restoreFactory() = devicePower(4)
+    /** Set device clock. year is little-endian; zone is UTC offset in 15-minute units. */
+    fun setTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, week: Int, zone: Int): ByteArray {
+        val payload = byteArrayOf(
+            (year and 0xFF).toByte(),
+            ((year ushr 8) and 0xFF).toByte(),
+            month.toByte(), day.toByte(), hour.toByte(), minute.toByte(), second.toByte(),
+            week.toByte(), zone.toByte()
+        )
+        return frame(CMD_SET, KEY_TIME, payload)
+    }
+    fun workStatus() = frame(CMD_FACTORY, KEY_WORK_STATUS)
     fun fileSearch(type: Int = 1, page: Int = 1) = frame(CMD_FILE, KEY_FILE_SEARCH, byteArrayOf(type.toByte(), page.toByte(), (page ushr 8).toByte()))
     fun fileRead(path: String) = frame(CMD_FILE, KEY_FILE_READ, path.toByteArray(Charsets.UTF_8) + byteArrayOf(0))
     fun sysWork(mode: Int, status: Int = 1) = frame(CMD_SET, KEY_SYS_WORK, byteArrayOf(mode.toByte(), status.toByte()))
@@ -85,6 +100,7 @@ object FactoryProtocol {
     fun u16(a: ByteArray, i: Int) = (a[i].toInt() and 255) or ((a[i+1].toInt() and 255) shl 8)
     fun i16(a: ByteArray, i: Int) = u16(a, i).let { if (it and 0x8000 != 0) it - 65536 else it }
     fun i32(a: ByteArray, i: Int) = ByteBuffer.wrap(a, i, 4).order(ByteOrder.LITTLE_ENDIAN).int
+    fun u32(a: ByteArray, i: Int) = ByteBuffer.wrap(a, i, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
 }
 
 class FrameParser(private val onFrame: (FactoryProtocol.Parsed) -> Unit, private val onCrcError: () -> Unit) {
@@ -105,4 +121,3 @@ class FrameParser(private val onFrame: (FactoryProtocol.Parsed) -> Unit, private
         }
     }
 }
-
