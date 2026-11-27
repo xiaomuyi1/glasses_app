@@ -1002,7 +1002,11 @@ class MainActivity : Activity(), BleTransport.Listener {
         meetingOpusParser.reset()
         meetingPlayer?.stopAndPlay()
         meetingPlayer = null
-        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        // Close the active business mode with the same mode value and status=0.
+        // Protocol 2.2.4: meeting mode is Mode=0x05; there is no separate
+        // stop mode (7/9 are not valid close commands in V3.02).
+        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 0))
+        append("TX 会议纪要业务关闭：CMD=02 KEY=08 Mode=05 Status=00")
         result.text = "会议纪要已停止"
         setTile("会议纪要", 0xFFC8E6C9.toInt())
         append("$message；5453 收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已实时解码播放 ${meetingOpusFrames} 帧")
@@ -1264,7 +1268,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         val shouldStop = meetingInput != null || meetingPlaying
         try { meetingInput?.close() } catch (_: Exception) { }
         meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
-        if (shouldStop) ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        if (shouldStop) ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 0))
         result.text = if (pass) message else "结果：会议纪要 FAIL"
         setTile("会议纪要", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
         append(message)
@@ -1272,7 +1276,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun stopMeetingPlayback(completed: Boolean, message: String) {
         try { meetingInput?.close() } catch (_: Exception) { }
         meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
-        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_STOP, 1))
+        ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 0))
         result.text = if (completed) "结果：会议纪要 PASS（$meetingFrames 帧）" else "结果：会议纪要 FAIL"
         setTile("会议纪要", if (completed) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
         append(message)

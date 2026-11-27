@@ -20,7 +20,6 @@ object FactoryProtocol {
     const val KEY_SYS_WORK = 0x08
     const val KEY_AUDIO_STREAM_PLAY = 0x09
     const val SYS_WORK_PLAY_MEETING = 5
-    const val SYS_WORK_STOP = 7
     const val KEY_MODE = 0x01
     const val KEY_TIME = 0x01
     const val KEY_WORK_STATUS = 0x15
