@@ -88,10 +88,20 @@ class BleTransport(private val context: Context, private val listener: Listener)
             listener.error("设备不在当前 RSSI 范围内，请重新扫描或调整范围")
             return
         }
-        stopScan(); close()
+        // A device row can be clicked while scanning is still active. Stop
+        // the scanner immediately without publishing a second "scan finished"
+        // update, then start the GATT connection in the same event.
+        stopScanForConnection()
+        close()
         val d=try { adapter?.getRemoteDevice(address) } catch(_:Exception){null} ?: run { listener.error("设备不存在"); return }
         listener.status("正在连接 $address…", false)
         gatt=d.connectGatt(context,false,gattCallback,BluetoothDevice.TRANSPORT_LE)
+    }
+    @SuppressLint("MissingPermission") private fun stopScanForConnection() {
+        handler.removeCallbacks(stop)
+        if (!scanning) return
+        adapter?.bluetoothLeScanner?.stopScan(callback)
+        scanning = false
     }
     @SuppressLint("MissingPermission") fun disconnect() { stopScan(); close(); listener.status("已断开", false) }
     @SuppressLint("MissingPermission") private fun close() {

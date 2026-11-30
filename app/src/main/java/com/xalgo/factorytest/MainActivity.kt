@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.content.pm.PackageManager
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,6 +29,10 @@ import java.util.Locale
 import java.util.Calendar
 
 class MainActivity : Activity(), BleTransport.Listener {
+    private companion object {
+        // Soft translucent red glass used for all failed test tiles.
+        const val FAIL_TILE_COLOR: Int = 0xD9E8B8C1.toInt()
+    }
     private lateinit var ble: BleTransport
     private lateinit var status: TextView
     private lateinit var connectedDevice: TextView
@@ -35,6 +40,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var scanDialog: AlertDialog? = null
     private var scanStatus: TextView? = null
     private var selectedDevice: BleTransport.Device? = null
+    private var connectingAddress: String? = null
     private lateinit var log: TextView
     private lateinit var result: TextView
     private val checks = LinkedHashMap<String, CheckBox>()
@@ -105,7 +111,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         result.text = "翻译模式：开始发送 Opus…"
         if (translationSender?.start() != true) {
             translationMode = false
-            setTile("翻译模式", 0xFFFFCDD2.toInt())
+            setTile("翻译模式", FAIL_TILE_COLOR)
         }
     }
     private val meetingOpusParser = MeetingOpusParser({ packet ->
@@ -192,7 +198,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackgroundColor(Color.WHITE)
+            // Light transparent-glass blue background, matching the reference
+            // UI while keeping all text and controls high-contrast.
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFFF5FBFF.toInt(), 0xFFE4F5FB.toInt(), 0xFFDDEBFA.toInt())
+            )
         }
         root.addView(tv("眼镜厂测", 22f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(4)) })
         status = tv("未连接", 13f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER }
@@ -210,14 +221,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         root.addView(connectedDevice, LinearLayout.LayoutParams(-1, -2))
         root.addView(button("参数设置") { showParameterDialog() }, LinearLayout.LayoutParams(-1, dp(44)))
 
-        val tip = tv("重启、关机、恢复出厂、设置时间、工作状态及会议/翻译模式无需进入产测", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
-        root.addView(tip)
         val grid = GridLayout(this).apply { columnCount = 4; rowCount = 6; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂")
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂", "OTA升级")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
-                setPadding(dp(3), dp(3), dp(3), dp(3)); background = tileBackground(0xFFF2F2F2.toInt())
+                setPadding(dp(3), dp(3), dp(3), dp(3)); background = tileBackground(0xB8FFFFFF.toInt())
                 setOnClickListener { onTileClicked(name) }
             }
             tiles[name] = tile
@@ -235,7 +244,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            setBackgroundColor(Color.WHITE)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFFF5FBFF.toInt(), 0xFFE4F5FB.toInt())
+            )
         }
         addNameFilterControl(box)
         addRssiControls(box)
@@ -256,10 +268,23 @@ class MainActivity : Activity(), BleTransport.Listener {
             scanDialog = null
             scanStatus = null
             devices = null
+            connectingAddress = null
             ble.stopScan()
         }
         dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { ble.scan() }
+        // Keep the dialog surface visible so the bottom action buttons remain
+        // visible, while removing the old heavy outer border.
+        dialog.window?.setBackgroundDrawable(
+            GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFFF5FBFF.toInt(), 0xFFE4F5FB.toInt())
+            ).apply { cornerRadius = dp(12).toFloat() }
+        )
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+            setTextColor(Color.BLACK)
+            setOnClickListener { ble.scan() }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Color.BLACK)
         ble.scan()
     }
     private fun addNameFilterControl(root: LinearLayout) {
@@ -318,6 +343,21 @@ class MainActivity : Activity(), BleTransport.Listener {
             override fun onStopTrackingTouch(bar: SeekBar) {}
         })
     }
+    private fun startOtaActivity() {
+        if (testing || micPerfActive) {
+            error("请先结束当前测试")
+            return
+        }
+        val device = selectedDevice
+        if (device == null) {
+            error("请先扫描并选择眼镜")
+            return
+        }
+        startActivity(Intent(this, TelinkOtaActivity::class.java).apply {
+            putExtra(TelinkOtaActivity.EXTRA_DEVICE_ADDRESS, device.address)
+            putExtra(TelinkOtaActivity.EXTRA_DEVICE_NAME, device.name)
+        })
+    }
     private fun showParameterDialog() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(4), dp(12), dp(4)) }
         val fields = LinkedHashMap<String, EditText>()
@@ -359,7 +399,11 @@ class MainActivity : Activity(), BleTransport.Listener {
             append("测试参数已保存")
         }.show()
     }
-    private fun tileBackground(color: Int) = GradientDrawable().apply { setColor(color); setStroke(dp(1), Color.BLACK); cornerRadius = dp(4).toFloat() }
+    private fun tileBackground(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        setStroke(dp(1), 0xFF78AFC7.toInt())
+        cornerRadius = dp(6).toFloat()
+    }
     private fun setTile(name: String, state: Int) { runOnUiThread { tiles[name]?.background = tileBackground(state) } }
     private fun setFactoryTile(state: Int = 0xFFF2F2F2.toInt()) {
         runOnUiThread {
@@ -403,6 +447,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         result.text = "待机"
     }
     private fun onTileClicked(name: String) {
+        if (name == "OTA升级") {
+            startOtaActivity()
+            return
+        }
         if (testing) return
         if (name == "OPS音频") { showOpsDialog(); return }
         if (name == "会议纪要") {
@@ -637,7 +685,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         testing = false
         current = null
         speakerStage = 0
-        setTile("喇叭", if (pass && sent) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        setTile("喇叭", if (pass && sent) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         result.text = if (pass && sent) "结果：喇叭 PASS" else "结果：喇叭 FAIL"
     }
     private fun startMicPerformanceTest() {
@@ -758,12 +806,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         ble.send(FactoryProtocol.micRawStop(micPerfMic))
         micPerfActive = false; micPerfAwaitingAck = false; micPerfCapturing = false; testing = false; current = null
         val outcome = if (pass) "PASS" else "FAIL"
-        setTile("Mic性能", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        setTile("Mic性能", if (pass) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         result.text = "结果：Mic$micPerfMic $outcome"
         append("Mic$micPerfMic 性能：$outcome - $message")
         micPerfOutcome?.apply {
             text = outcome
-            setTextColor(if (pass) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
+            setTextColor(Color.BLACK)
         }
         micPerfStatus?.text = message
         micPerfDialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.text = "关闭"
@@ -856,6 +904,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                 connectedDevice.text = selectedDevice?.let { "已连接：${it.name}\n${it.address}" } ?: "BLE 已连接"
                 connectedDevice.visibility = View.VISIBLE
                 scanDialog?.dismiss()
+                connectingAddress = null
                 resetTestTilesForReconnect()
             } else if (!connected) {
                 connectedDevice.visibility = View.GONE
@@ -866,25 +915,51 @@ class MainActivity : Activity(), BleTransport.Listener {
     override fun devices(list: List<BleTransport.Device>) {
         runOnUiThread {
             val container = devices ?: return@runOnUiThread
+            // Once a row has been selected, freeze the list while the GATT
+            // connection is being established. This prevents late scan
+            // callbacks from making the UI look as if scanning resumed.
+            if (connectingAddress != null) return@runOnUiThread
             container.removeAllViews()
             if (list.isEmpty()) {
                 container.addView(tv("暂无符合 RSSI 范围的有名称 BLE 设备", 13f).apply { setTextColor(Color.DKGRAY) })
             }
             list.forEach { d ->
-                container.addView(button("${d.name}\n${d.address}  RSSI ${d.rssi} dBm") {
+                val row = button("${d.name}\n${d.address}  RSSI ${d.rssi} dBm") {
                     selectedDevice = d
-                    // Stop discovery before starting GATT connection. This is
-                    // done immediately on the UI click so scan callbacks and
-                    // the connection flow cannot run concurrently.
-                    ble.stopScan()
+                    connectingAddress = d.address
+                    // Mark the selected device immediately and disable it so
+                    // the user gets clear feedback while scanning is stopped
+                    // and the GATT connection starts.
+                    container.findViewWithTag<View>(d.address)?.apply {
+                        // Keep the original row bounds and blue outline while
+                        // changing only the tile fill to green.
+                        background = tileBackground(0xFFC8E6C9.toInt())
+                    backgroundTintList = null
+                        isEnabled = false
+                    }
                     scanStatus?.text = "正在连接 ${d.address}…"
-                    scanDialog?.dismiss()
                     ble.connect(d.address)
-                }.apply { setTextColor(Color.BLACK); isAllCaps = false })
+                }.apply {
+                    tag = d.address
+                    setTextColor(Color.BLACK)
+                    isAllCaps = false
+                    // Light charcoal result surface with the same rounded
+                    // blue outline as the main page tiles.
+                    background = tileBackground(0xFFD7DDE0.toInt())
+                    backgroundTintList = null
+                }
+                container.addView(row)
             }
         }
     }
-    override fun error(s:String){append("错误：$s");runOnUiThread{scanStatus?.text=s;Toast.makeText(this,s,Toast.LENGTH_SHORT).show()}}
+    override fun error(s:String){
+        append("错误：$s")
+        runOnUiThread {
+            connectingAddress = null
+            scanStatus?.text=s
+            Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
+        }
+    }
     override fun audio(data: ByteArray) {
         if (micPerfActive) micPerfParser.feed(data)
         if (meetingLive) {
@@ -988,7 +1063,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (!ble.send(FactoryProtocol.sysWork(2, 1))) {
             translationStarting = false
             translationMode = false
-            setTile("翻译模式", 0xFFFFCDD2.toInt())
+            setTile("翻译模式", FAIL_TILE_COLOR)
             return
         }
         handler.removeCallbacks(translationStartRunnable)
@@ -1168,7 +1243,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                 temp?.delete()
                 append("OPS 保存失败：${e.message}")
                 result.text = if (meetingPlaybackRequested) "结果：会议纪要 FAIL" else "结果：OPS 音频 FAIL"
-                setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", 0xFFFFCDD2.toInt())
+                setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", FAIL_TILE_COLOR)
                 return
             }
             val elapsedMs = if (opsStartedAtMs > 0L) {
@@ -1184,7 +1259,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             temp?.delete()
             append("$message，已接收 $opsReceived / $opsExpected B")
             result.text = if (meetingPlaybackRequested) "结果：会议纪要 FAIL" else "结果：OPS 音频 FAIL"
-            setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", 0xFFFFCDD2.toInt())
+            setTile(if (meetingPlaybackRequested) "会议纪要" else "OPS音频", FAIL_TILE_COLOR)
         }
     }
     private fun startMeetingPlayback(file: File) {
@@ -1229,7 +1304,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
         if (shouldStop) ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 0))
         result.text = if (pass) message else "结果：会议纪要 FAIL"
-        setTile("会议纪要", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        setTile("会议纪要", if (pass) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         append(message)
     }
     private fun stopMeetingPlayback(completed: Boolean, message: String) {
@@ -1237,7 +1312,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         meetingInput = null; meetingPlaying = false; meetingAwaitingAck = false; meetingFile = null
         ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 0))
         result.text = if (completed) "结果：会议纪要 PASS（$meetingFrames 帧）" else "结果：会议纪要 FAIL"
-        setTile("会议纪要", if (completed) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        setTile("会议纪要", if (completed) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         append(message)
     }
     private fun formatSpeed(bytesPerSecond: Double): String {
@@ -1315,7 +1390,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                 val color = when (level) {
                     BioNoiseProtocol.Level.NORMAL -> 0xFFC8E6C9.toInt()
                     BioNoiseProtocol.Level.HIGH -> 0xFFFFE082.toInt()
-                    BioNoiseProtocol.Level.ABNORMAL -> 0xFFFFCDD2.toInt()
+                    BioNoiseProtocol.Level.ABNORMAL -> FAIL_TILE_COLOR
                     BioNoiseProtocol.Level.UNKNOWN -> 0xFFF2F2F2.toInt()
                 }
                 label.background = tileBackground(color)
@@ -1340,7 +1415,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         current = null
         queue.clear()
         result.text = "结果：电极噪声 ${if (pass) "PASS" else "FAIL"}"
-        setTile("电极噪声", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        setTile("电极噪声", if (pass) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         append("$message，正在停止原始流并关闭传感器")
         val stop = FactoryProtocol.streamStop()
         val close = FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(0))
@@ -1349,7 +1424,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (!stopped) {
                 testing = false
                 result.text = "结果：电极噪声 FAIL（停止原始流发送失败）"
-                setTile("电极噪声", 0xFFFFCDD2.toInt())
+                setTile("电极噪声", FAIL_TILE_COLOR)
                 append("停止原始流发送失败，未继续关闭传感器")
                 return@send
             }
@@ -1358,7 +1433,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                 testing = false
                 if (!closed) {
                     result.text = "结果：电极噪声 FAIL（关闭传感器发送失败）"
-                    setTile("电极噪声", 0xFFFFCDD2.toInt())
+                    setTile("电极噪声", FAIL_TILE_COLOR)
                     append("关闭电极传感器发送失败")
                 }
                 append("电极噪声测试结束")
@@ -1526,12 +1601,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (c.name == "进入厂测") { factoryMode = pass }
         if (c.name == "退出厂测" && pass) { factoryMode = false }
         if (c.name != "进入厂测" && c.name != "退出厂测") {
-            val state = if (!pass) 0xFFFFCDD2.toInt()
+            val state = if (!pass) FAIL_TILE_COLOR
                 else if (electrodeNoiseActive) 0xFFFFE082.toInt()
                 else 0xFFC8E6C9.toInt()
             setTile(activeTile, state)
         }
-        if (c.name == "进入厂测" || c.name == "退出厂测") setFactoryTile(if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
+        if (c.name == "进入厂测" || c.name == "退出厂测") setFactoryTile(if (pass) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         if (!pass) {
             testing = false
             queue.clear()
