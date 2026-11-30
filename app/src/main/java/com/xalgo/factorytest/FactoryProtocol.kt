@@ -31,10 +31,10 @@ object FactoryProtocol {
     const val KEY_GSENSOR = 0x0B
     const val KEY_TEMP = 0x0D
     const val KEY_NAND = 0x0D
-    const val KEY_DMIC = 0x0C
     const val KEY_VAD = 0x12
     const val KEY_SPEAKER = 0x13
     const val KEY_MIC_RAW = 0x14
+    const val KEY_MIC_DATA = 0x04
     const val KEY_BIO = 0x0A
     const val KEY_WEAR = 0x09
     const val KEY_FILE_SEARCH = 0x01
@@ -67,7 +67,7 @@ object FactoryProtocol {
     fun queryWear() = frame(CMD_GET, KEY_WEAR)
     fun command(key: Int, payload: ByteArray = byteArrayOf()) = frame(CMD_FACTORY, key, payload)
     fun micRawStart(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(1, mic.toByte()))
-    fun micRawStop() = command(KEY_MIC_RAW, byteArrayOf(0, 0))
+    fun micRawStop(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(0, mic.toByte()))
     fun devicePower(mode: Int) = frame(CMD_DEVICE, KEY_DEVICE_STATUS, byteArrayOf(mode.toByte()))
     /** Restore device settings to factory defaults (CMD=0x05, KEY=0x01, mode=0x04). */
     fun restoreFactory() = devicePower(4)

@@ -8,37 +8,48 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Reassembles the 0x5453 PCM stream: [len LE][mic][reserved][PCM]. */
-class MicPcmParser(private val onFrame: (mic: Int, pcm: ShortArray) -> Unit) {
-    private val data = ArrayList<Byte>()
-    private var expected = -1
-    private var frameMic = 0
+/** PCM data is carried directly in framed CMD=0xFF, KEY=0x04 responses. */
 
-    fun reset() { data.clear(); expected = -1; frameMic = 0 }
+/**
+ * Reassembles the firmware's 5453 notifications. V3.04 sends each frame as
+ * [0xFF][0x04][640 bytes PCM], split by BLE MTU when necessary.
+ */
+class MicRawPcmParser(private val onFrame: (ByteArray) -> Unit) {
+    private val pcm = ByteArray(640)
+    private var pcmSize = 0
+    private var prefixState = 0
+    private var headerReady = false
+
+    fun reset() {
+        pcmSize = 0
+        prefixState = 0
+        headerReady = false
+    }
 
     fun feed(bytes: ByteArray) {
-        bytes.forEach { data.add(it) }
-        while (true) {
-            if (expected < 0) {
-                if (data.size < 4) return
-                val len = (data[0].toInt() and 255) or ((data[1].toInt() and 255) shl 8)
-                val mic = data[2].toInt() and 255
-                if (len <= 0 || len > 4096 || mic !in 1..4) { data.removeAt(0); continue }
-                expected = len
-                frameMic = mic
-                repeat(4) { data.removeAt(0) }
+        for (value in bytes) {
+            val b = value.toInt() and 0xFF
+            if (!headerReady) {
+                if (prefixState == 0) {
+                    prefixState = if (b == 0xFF) 1 else 0
+                    continue
+                }
+                if (b == 0x04) {
+                    prefixState = 0
+                    headerReady = true
+                    pcmSize = 0
+                    continue
+                }
+                prefixState = if (b == 0xFF) 1 else 0
+                continue
             }
-            if (data.size < expected) return
-            val pcm = ShortArray(expected / 2)
-            for (i in pcm.indices) {
-                val lo = data[i * 2].toInt() and 255
-                val hi = data[i * 2 + 1].toInt()
-                pcm[i] = (lo or (hi shl 8)).toShort()
+            pcm[pcmSize++] = value
+            if (pcmSize == pcm.size) {
+                onFrame(pcm.copyOf())
+                pcmSize = 0
+                prefixState = 0
+                headerReady = false
             }
-            repeat(expected) { data.removeAt(0) }
-            val mic = frameMic
-            expected = -1
-            onFrame(mic, pcm)
         }
     }
 }

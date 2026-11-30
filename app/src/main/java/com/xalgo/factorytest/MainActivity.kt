@@ -51,12 +51,6 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
     private var speakerDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
-    private var dmicEnergyDialog: AlertDialog? = null
-    private var dmicEnergyContent: LinearLayout? = null
-    private var dmicQuietEnergy: Pair<Boolean, String>? = null
-    private var dmicStandardEnergy: Pair<Boolean, String>? = null
-    private var dmicQuietValues: List<Int>? = null
-    private var dmicStandardValues: List<Int>? = null
     private var electrodeNoiseDialog: AlertDialog? = null
     private var electrodeNoiseActive = false
     private var electrodeNoiseStartedAt = 0L
@@ -144,10 +138,6 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
     private val opsPacketSize = 4 * 1024
     private val opsMaxPayload = opsPacketSize - 8 - 2 // packet header + CRC16
-    private var dmicQuietMin = 1000
-    private var dmicQuietMax = 2147483647
-    private var dmicStandardMin = 1000
-    private var dmicStandardMax = 2147483647
     private var micAmpMinDb = -18.0
     private var micAmpMaxDb = -11.0
     private var micPeakMinDb = -14.0
@@ -162,14 +152,13 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var micPerfStartedAt = 0L
     private var micPerfFrames = 0
     private val micPerfPcm = ByteArrayOutputStream()
-    private val micPerfParser = MicPcmParser { mic, pcm -> onMicPcmFrame(mic, pcm) }
+    private val micPerfParser = MicRawPcmParser { bytes -> onMicPcmData(bytes) }
     private var micPerfPlayer: MediaPlayer? = null
     private var micPerfDialog: AlertDialog? = null
     private var micPerfStatus: TextView? = null
     private var micPerfOutcome: TextView? = null
     private var micPerfWave: MicPerformanceView? = null
     private var micPerfWaveOverlay: MicWaveFixedOverlay? = null
-    private val micPerfTimeout = Runnable { if (micPerfActive && micPerfAwaitingAck) finishMicPerformance(false, "启动 PCM 测试无响应") }
     private val micPerfFinish = Runnable { if (micPerfActive && !micPerfAwaitingAck) completeMicPerformance() }
     private val micPerfStart = Runnable { startMicTonePlayback() }
     private val micPerfPlaybackTimeout = Runnable { if (micPerfActive) finishMicPerformance(false, "1 kHz 测试音播放超时") }
@@ -224,7 +213,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         val tip = tv("重启、关机、恢复出厂、设置时间、工作状态及会议/翻译模式无需进入产测", 14f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
         root.addView(tip)
         val grid = GridLayout(this).apply { columnCount = 4; rowCount = 6; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "DMIC", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂")
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
@@ -343,8 +332,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         row("ACC Y 下限", accYMin.toString()); row("ACC Y 上限", accYMax.toString())
         row("ACC Z 下限", accZMin.toString()); row("ACC Z 上限", accZMax.toString())
         row("固件版本号", expectedVersion)
-        row("DMIC 静音下限", dmicQuietMin.toString()); row("DMIC 静音上限", dmicQuietMax.toString())
-        row("DMIC 标准声音下限", dmicStandardMin.toString()); row("DMIC 标准声音上限", dmicStandardMax.toString())
         row("Mic幅度下限 dBFS", micAmpMinDb.toString()); row("Mic幅度上限 dBFS", micAmpMaxDb.toString())
         row("Mic峰值下限 dBFS", micPeakMinDb.toString()); row("Mic峰值上限 dBFS", micPeakMaxDb.toString())
         row("Mic定频频率容差 Hz", micFreqToleranceHz.toString())
@@ -357,8 +344,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             accYMin = int("ACC Y 下限", accYMin); accYMax = int("ACC Y 上限", accYMax)
             accZMin = int("ACC Z 下限", accZMin); accZMax = int("ACC Z 上限", accZMax)
             expectedVersion = text("固件版本号").ifBlank { expectedVersion }
-            dmicQuietMin = int("DMIC 静音下限", dmicQuietMin); dmicQuietMax = int("DMIC 静音上限", dmicQuietMax)
-            dmicStandardMin = int("DMIC 标准声音下限", dmicStandardMin); dmicStandardMax = int("DMIC 标准声音上限", dmicStandardMax)
             micAmpMinDb = text("Mic幅度下限 dBFS").toDoubleOrNull() ?: micAmpMinDb
             micAmpMaxDb = text("Mic幅度上限 dBFS").toDoubleOrNull() ?: micAmpMaxDb
             micPeakMinDb = text("Mic峰值下限 dBFS").toDoubleOrNull() ?: micPeakMinDb
@@ -406,13 +391,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         speakerDialog = null
         batteryDialog?.dismiss()
         batteryDialog = null
-        dmicEnergyDialog?.dismiss()
-        dmicEnergyDialog = null
-        dmicEnergyContent = null
-        dmicQuietEnergy = null
-        dmicStandardEnergy = null
-        dmicQuietValues = null
-        dmicStandardValues = null
         electrodeNoiseDialog?.dismiss()
         electrodeNoiseDialog = null
         electrodeWaveViews = null
@@ -444,7 +422,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         if (testing) return
         if (name == "喇叭") { startSpeakerTest(); return }
-        if (name == "DMIC") { startDmicTest(); return }
         if (name == "Mic性能") { startMicPerformanceTest(); return }
         if (name == "电极噪声") { startElectrodeNoiseTest(); return }
         val step = tileStep(name) ?: return
@@ -663,15 +640,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         setTile("喇叭", if (pass && sent) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
         result.text = if (pass && sent) "结果：喇叭 PASS" else "结果：喇叭 FAIL"
     }
-    private fun startDmicTest() {
-        activeTile = "DMIC"
-        queue.clear()
-        queue.addAll(dmicSteps())
-        testing = true
-        result.text = "测试中：DMIC 静音"
-        setTile("DMIC", 0xFFFFE082.toInt())
-        nextStep()
-    }
     private fun startMicPerformanceTest() {
         if (micPerfActive) return
         val choices = arrayOf("Mic1", "Mic2", "Mic3", "Mic4")
@@ -683,7 +651,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun beginMicPerformance(mic: Int) {
         if (!connected || !factoryMode || testing) return
         micPerfActive = true
-        micPerfAwaitingAck = true
+        micPerfAwaitingAck = false
         micPerfCapturing = false
         micPerfTailCapturing = false
         micPerfMic = mic
@@ -723,19 +691,19 @@ class MainActivity : Activity(), BleTransport.Listener {
         micPerfDialog?.setOnDismissListener { if (micPerfActive) stopMicPerformance(false) }
         micPerfDialog?.show()
         micPerfDialog?.window?.setLayout((resources.displayMetrics.widthPixels * 0.96f).toInt(), -2)
-        append("TX Mic$mic PCM: ${FactoryProtocol.hex(FactoryProtocol.micRawStart(mic))}")
-        if (!ble.send(FactoryProtocol.micRawStart(mic))) { finishMicPerformance(false, "PCM 测试指令发送失败"); return }
-        handler.postDelayed(micPerfTimeout, 3000L)
+        val startCommand = FactoryProtocol.micRawStart(mic)
+        append("TX Mic$mic PCM: ${FactoryProtocol.hex(startCommand)}")
+        if (!ble.send(startCommand)) { finishMicPerformance(false, "PCM 测试指令发送失败"); return }
+        micPerfStatus?.text = "已启动 PCM，200 ms 后播放 1 kHz 测试音…"
+        handler.postDelayed(micPerfStart, 200L)
     }
 
-    private fun onMicPcmFrame(mic: Int, pcm: ShortArray) {
-        if (!micPerfActive || !micPerfCapturing || mic != micPerfMic) return
+    private fun onMicPcmData(bytes: ByteArray) {
+        if (!micPerfActive || !micPerfCapturing || bytes.isEmpty()) return
         micPerfFrames++
-        val bytes = ByteArray(pcm.size * 2)
-        for (i in bytes.indices) bytes[i] = if ((i and 1) == 0) (pcm[i / 2].toInt() and 255).toByte() else (pcm[i / 2].toInt() shr 8).toByte()
         micPerfPcm.write(bytes)
         val phase = if (micPerfTailCapturing) "1 kHz 测试音已结束，继续接收 200 ms PCM" else "正在播放 1 kHz 测试音并采集 PCM"
-        micPerfStatus?.text = "Mic$mic $phase：已收 ${micPerfPcm.size() / 2} samples"
+        micPerfStatus?.text = "Mic$micPerfMic $phase：已收 ${micPerfPcm.size() / 2} samples"
     }
 
     private fun startMicTonePlayback() {
@@ -773,9 +741,9 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun stopMicPerformance(passive: Boolean) {
         if (!micPerfActive) return
         handler.removeCallbacks(micPerfStart); handler.removeCallbacks(micPerfPlaybackTimeout)
-        handler.removeCallbacks(micPerfTimeout); handler.removeCallbacks(micPerfFinish)
+        handler.removeCallbacks(micPerfFinish)
         micPerfPlayer?.stop(); micPerfPlayer?.release(); micPerfPlayer = null
-        ble.send(FactoryProtocol.micRawStop())
+        ble.send(FactoryProtocol.micRawStop(micPerfMic))
         micPerfActive = false; micPerfAwaitingAck = false
         micPerfCapturing = false
         testing = false; current = null
@@ -785,9 +753,9 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun finishMicPerformance(pass: Boolean, message: String) {
         if (!micPerfActive) return
         handler.removeCallbacks(micPerfStart); handler.removeCallbacks(micPerfPlaybackTimeout)
-        handler.removeCallbacks(micPerfTimeout); handler.removeCallbacks(micPerfFinish)
+        handler.removeCallbacks(micPerfFinish)
         micPerfPlayer?.stop(); micPerfPlayer?.release(); micPerfPlayer = null
-        ble.send(FactoryProtocol.micRawStop())
+        ble.send(FactoryProtocol.micRawStop(micPerfMic))
         micPerfActive = false; micPerfAwaitingAck = false; micPerfCapturing = false; testing = false; current = null
         val outcome = if (pass) "PASS" else "FAIL"
         setTile("Mic性能", if (pass) 0xFFC8E6C9.toInt() else 0xFFFFCDD2.toInt())
@@ -946,16 +914,8 @@ class MainActivity : Activity(), BleTransport.Listener {
                 else sendNextMeetingFrame()
                 return@runOnUiThread
             }
-            if (micPerfActive && p.cmd == FactoryProtocol.CMD_FACTORY && p.key == FactoryProtocol.KEY_MIC_RAW) {
-                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
-                if (micPerfAwaitingAck) {
-                    micPerfAwaitingAck = false
-                    handler.removeCallbacks(micPerfTimeout)
-                    if (!ok) { finishMicPerformance(false, "眼镜拒绝启动 PCM") ; return@runOnUiThread }
-                    micPerfCapturing = false
-                    micPerfStatus?.text = "已启动 PCM，200 ms 后播放 1 kHz 测试音…"
-                    handler.postDelayed(micPerfStart, 200L)
-                }
+            if (micPerfActive && p.cmd == FactoryProtocol.CMD_FACTORY && p.key == FactoryProtocol.KEY_MIC_DATA) {
+                onMicPcmData(p.payload)
                 return@runOnUiThread
             }
             // Suppress the high-rate stream even after stopping, when buffered packets may still arrive.
@@ -964,7 +924,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (!testing) return@runOnUiThread
             if (handleElectrodeNoiseFrame(p)) return@runOnUiThread
             val c = current ?: return@runOnUiThread
-            // DMIC setup responses must not skip the sampling interval or be treated as energy data.
             if (c.afterWriteDelayMs > 0) return@runOnUiThread
             if (p.cmd != c.expectCmd || p.key != c.expectKey) return@runOnUiThread
             handler.removeCallbacksAndMessages(null)
@@ -1298,32 +1257,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (showLog) append("OPS 传输速率：$speedText，累计 $opsReceived B，用时 $elapsedText")
     }
     private fun step(name:String,cmd:ByteArray,ec:Int,ek:Int,timeout:Long=3000,check:(FactoryProtocol.Parsed)->Pair<Boolean,String>)=TestStep(name,cmd,ec,ek,timeout,check)
-    private fun dmicSteps(): List<TestStep> {
-        dmicQuietEnergy = null
-        dmicStandardEnergy = null
-        dmicQuietValues = null
-        dmicStandardValues = null
-        dmicEnergyDialog?.dismiss()
-        dmicEnergyDialog = null
-        dmicEnergyContent = null
-        fun energy(name:String)=step(name,FactoryProtocol.command(FactoryProtocol.KEY_DMIC,byteArrayOf(3)),0xFF,FactoryProtocol.KEY_DMIC){p->
-            if(p.payload.size<18) false to "能量响应长度不足" else {
-                val raw=(0 until 4).map{FactoryProtocol.i32(p.payload,2+it*4)}
-                // The device reports channel 1/2 in the opposite order of the glasses layout.
-                val vals = listOf(raw[1], raw[0], raw[2], raw[3])
-                if (name.contains("静音")) dmicQuietValues = vals else dmicStandardValues = vals
-                val pass = p.payload[0].toInt()!=0 && p.payload[1].toInt()==1 && vals.all { v -> if (name.contains("静音")) v in dmicQuietMin..dmicQuietMax else v in dmicStandardMin..dmicStandardMax }
-                pass to vals.mapIndexed { index, value -> "MIC${index + 1}: $value" }.joinToString("\n")
-            }
-        }
-        return listOf(
-            step("DMIC 静音设置",FactoryProtocol.command(FactoryProtocol.KEY_DMIC,byteArrayOf(1)),0xFF,FactoryProtocol.KEY_DMIC){true to "已设置"}.copy(afterWriteDelayMs = 2000),
-            energy("DMIC 静音能量"),
-            step("DMIC 标准声音设置",FactoryProtocol.command(FactoryProtocol.KEY_DMIC,byteArrayOf(2)),0xFF,FactoryProtocol.KEY_DMIC){true to "已启动喇叭发声采样"}.copy(afterWriteDelayMs = 2000),
-            energy("DMIC 标准声音能量"),
-            step("DMIC 关闭",FactoryProtocol.command(FactoryProtocol.KEY_DMIC,byteArrayOf(0)),0xFF,FactoryProtocol.KEY_DMIC){true to "已关闭"}
-        )
-    }
     private fun beginElectrodeNoiseMonitoring() {
         current = null
         queue.clear()
@@ -1514,7 +1447,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["G-sensor"]!!.isChecked) queue.add(gsensor())
         if (checks["温度"]!!.isChecked) queue.add(temp())
         if (checks["存储 NAND"]!!.isChecked) queue.add(generic("存储 NAND", 0x0D))
-        if (checks["DMIC"]!!.isChecked) queue.addAll(dmicSteps())
         if (checks["VAD"]!!.isChecked) queue.add(generic("VAD", FactoryProtocol.KEY_VAD))
         if (checks["PPG"]!!.isChecked) queue.add(generic("PPG", FactoryProtocol.KEY_PPG))
         if (checks["马达"]!!.isChecked) queue.add(generic("马达", 0x0C))
@@ -1565,7 +1497,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             }
             return
         }
-        if (c.name.startsWith("DMIC")) result.text = "测试中：${c.name}"
         if (!ble.send(c.cmd)) { finishStep(false, "BLE 写入失败"); return }
         handler.postDelayed({ if (testing && current === c) finishStep(false, "等待响应超时") }, c.timeout)
     }
@@ -1574,18 +1505,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         handler.removeCallbacksAndMessages(null)
         append("${c.name}: ${if (pass) "PASS" else "FAIL"} - $value")
         if (c.name == "电池") showBatteryVoltage(value, pass)
-        if (c.name == "DMIC 静音能量") {
-            dmicQuietEnergy = pass to value
-        }
-        if (c.name == "DMIC 标准声音能量") {
-            dmicStandardEnergy = pass to value
-        }
-        if (c.name.startsWith("DMIC") && (!pass || c.name.endsWith("能量") || c.name == "DMIC 关闭")) {
-            showDmicEnergy(
-                if (!pass) "FAIL" else if (c.name == "DMIC 关闭") "PASS" else "采集中",
-                if (!pass) "${c.name}：$value" else null
-            )
-        }
         if (electrodeNoiseActive && !pass) {
             finishElectrodeNoise(false, value)
             return
@@ -1608,7 +1527,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (c.name == "退出厂测" && pass) { factoryMode = false }
         if (c.name != "进入厂测" && c.name != "退出厂测") {
             val state = if (!pass) 0xFFFFCDD2.toInt()
-                else if (electrodeNoiseActive || (c.name.startsWith("DMIC") && queue.isNotEmpty())) 0xFFFFE082.toInt()
+                else if (electrodeNoiseActive) 0xFFFFE082.toInt()
                 else 0xFFC8E6C9.toInt()
             setTile(activeTile, state)
         }
@@ -1618,7 +1537,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             queue.clear()
             current = null
             result.text = "结果：FAIL（${c.name}）"
-            if (c.name.startsWith("DMIC")) ble.send(FactoryProtocol.command(FactoryProtocol.KEY_DMIC, byteArrayOf(0)))
             if (c.name.startsWith("电极噪声")) {
                 ble.send(FactoryProtocol.streamStop())
                 ble.send(FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(0)))
@@ -1639,84 +1557,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             .create()
         batteryDialog?.show()
     }
-    private fun showDmicEnergy(state: String, failure: String?) {
-        fun section(label: String, reading: Pair<Boolean, String>?): String =
-            if (reading == null) "$label\n未采集"
-            else "$label ${if (reading.first) "PASS" else "FAIL"}\n${reading.second}"
-        val title = "DMIC 能量 $state"
-        dmicEnergyDialog?.takeIf { it.isShowing }?.let {
-            it.setTitle(title)
-            renderDmicEnergyContent(failure)
-            return
-        }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-        }
-        dmicEnergyContent = content
-        renderDmicEnergyContent(failure)
-        dmicEnergyDialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(ScrollView(this).apply { addView(content) })
-            .setPositiveButton("确定", null)
-            .create()
-        dmicEnergyDialog?.show()
-    }
-    private fun renderDmicEnergyContent(failure: String?) {
-        val content = dmicEnergyContent ?: return
-        content.removeAllViews()
-        addDmicEnergySection(content, "静音能量", dmicQuietEnergy, dmicQuietValues)
-        addDmicEnergySection(content, "标准声音能量", dmicStandardEnergy, dmicStandardValues)
-        failure?.let { content.addView(tv(it, 13f).apply { setTextColor(0xFFB00020.toInt()) }) }
-    }
-    private fun addDmicEnergySection(root: LinearLayout, label: String, reading: Pair<Boolean, String>?, values: List<Int>?) {
-        val status = when {
-            reading == null -> "未采集"
-            reading.first -> "PASS"
-            else -> "FAIL"
-        }
-        root.addView(tv("$label  $status", 14f).apply {
-            setTextColor(if (reading?.first == false) 0xFFB00020.toInt() else Color.BLACK)
-            setPadding(dp(8), 0, dp(8), 0)
-        })
-        if (values != null) root.addView(dmicGlassesDiagram(values))
-        if (reading != null) root.addView(tv(reading.second, 16f).apply {
-            setTextColor(Color.DKGRAY)
-            setPadding(dp(8), 0, dp(8), 0)
-        })
-        else root.addView(tv("暂无数据", 12f).apply { setTextColor(Color.DKGRAY) })
-        root.addView(Space(this).apply { minimumHeight = dp(2) })
-    }
-    private fun dmicGlassesDiagram(values: List<Int>): FrameLayout {
-        val frame = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
-            minimumHeight = dp(145)
-        }
-        val glasses = ImageView(this).apply {
-            setImageResource(com.xalgo.factorytest.R.drawable.ic_glasses_dmic)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            contentDescription = "眼镜麦克风位置示意图"
-        }
-        frame.addView(glasses, FrameLayout.LayoutParams(dp(140), dp(127), Gravity.CENTER))
-        addMicMarker(frame, "MIC3\n${values.getOrElse(2) { 0 }}", Gravity.TOP or Gravity.START, 14)
-        addMicMarker(frame, "MIC2\n${values.getOrElse(1) { 0 }}", Gravity.TOP or Gravity.END, 14)
-        addMicMarker(frame, "MIC4\n${values.getOrElse(3) { 0 }}", Gravity.TOP or Gravity.START, 96)
-        addMicMarker(frame, "MIC1\n${values.getOrElse(0) { 0 }}", Gravity.TOP or Gravity.END, 96)
-        return frame
-    }
-    private fun addMicMarker(frame: FrameLayout, text: String, gravity: Int, top: Int) {
-        val marker = tv(text, 14f).apply {
-            setTextColor(Color.BLACK)
-            setBackgroundColor(0xFFE8F5E9.toInt())
-            this.gravity = Gravity.CENTER
-            minWidth = dp(62)
-        }
-        val lp = FrameLayout.LayoutParams(dp(72), dp(46), gravity).apply {
-            topMargin = dp(top)
-            if (gravity and Gravity.END != 0) rightMargin = dp(2) else leftMargin = dp(2)
-        }
-        frame.addView(marker, lp)
-    }
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){scanDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    override fun onDestroy(){scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
