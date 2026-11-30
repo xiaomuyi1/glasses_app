@@ -243,7 +243,7 @@ class BleTransport(private val context: Context, private val listener: Listener)
                     if (!accepted) connectionFailed("文件通道通知设置失败")
                 } else {
                     ready = true
-                    listener.status("BLE 已连接，通知已开启（含文件通道）", true)
+                    listener.status("BLE 已连接，通知已开启", true)
                 }
             }
         }
