@@ -19,6 +19,7 @@ object FactoryProtocol {
     const val CMD_SET = 0x02
     const val KEY_SYS_WORK = 0x08
     const val KEY_AUDIO_STREAM_PLAY = 0x09
+    const val KEY_MUSIC_VOLUME = 0x03
     const val SYS_WORK_TRANSLATE = 2
     const val SYS_WORK_PLAY_MEETING = 5
     const val KEY_MODE = 0x01
@@ -66,6 +67,9 @@ object FactoryProtocol {
     fun streamStart() = frame(CMD_STREAM, 2, byteArrayOf(4, 1))
     fun streamStop() = frame(CMD_STREAM, 2, byteArrayOf(4, 2))
     fun queryWear() = frame(CMD_GET, KEY_WEAR)
+    fun getMusicVolume() = frame(CMD_GET, KEY_MUSIC_VOLUME)
+    /** 音量控制：0 减一级，1 加一级；设备音量范围为 1～10。 */
+    fun setMusicVolume(volumeCtrl: Int) = frame(CMD_SET, KEY_MUSIC_VOLUME, byteArrayOf((volumeCtrl and 1).toByte()))
     fun command(key: Int, payload: ByteArray = byteArrayOf()) = frame(CMD_FACTORY, key, payload)
     fun micRawStart(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(1, mic.toByte()))
     fun micRawStop(mic: Int) = command(KEY_MIC_RAW, byteArrayOf(0, mic.toByte()))

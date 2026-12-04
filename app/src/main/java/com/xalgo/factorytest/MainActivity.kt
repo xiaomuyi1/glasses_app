@@ -54,6 +54,8 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var deviceNameFilter = ""
     private var factoryMode = false
     private var activeTile = ""
+    private var volumeQueryPending = false
+    private var volumeSetPending = false
     private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
     private var speakerDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
@@ -230,7 +232,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         root.addView(button("参数设置") { showParameterDialog() }, LinearLayout.LayoutParams(-1, dp(44)))
 
         val grid = GridLayout(this).apply { columnCount = 4; rowCount = 6; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "重启", "关机", "恢复出厂", "OTA升级")
+        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "音量", "重启", "关机", "恢复出厂", "OTA升级")
         names.forEach { name ->
             val tile = TextView(this).apply {
                 text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
@@ -472,7 +474,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
         if (name == "恢复出厂") { confirmRestoreFactory(); return }
         if (name == "设置时间") { showSetTimeDialog(); return }
-        if (!factoryMode && name != "工作状态" && name != "重启" && name != "关机") {
+        if (name == "音量") { startVolumeControl(); return }
+        if (!factoryMode && name != "工作状态" && name != "音量" && name != "重启" && name != "关机") {
             Toast.makeText(this, "请先点击进入产测", Toast.LENGTH_SHORT).show()
             return
         }
@@ -561,6 +564,45 @@ class MainActivity : Activity(), BleTransport.Listener {
                     }
                 }
             }.show()
+    }
+
+    private fun startVolumeControl() {
+        if (!connected) { error("请先扫描并连接眼镜"); return }
+        if (volumeQueryPending || volumeSetPending) return
+        activeTile = "音量"
+        setTile("音量", 0xFFFFE082.toInt())
+        result.text = "音量：正在获取当前等级…"
+        append("TX 获取音量：CMD=03 KEY=03")
+        volumeQueryPending = true
+        if (!ble.send(FactoryProtocol.getMusicVolume())) {
+            volumeQueryPending = false
+            setTile("音量", FAIL_TILE_COLOR)
+            result.text = "音量：获取失败"
+            append("音量获取 BLE 写入失败")
+        }
+    }
+
+    private fun showVolumeControlDialog(level: Int) {
+        AlertDialog.Builder(this)
+            .setTitle("音量控制")
+            .setMessage("当前音量等级：$level（范围 1～10）")
+            .setItems(arrayOf("降低一级（0）", "增加一级（1）")) { _, which ->
+                val ctrl = if (which == 0) 0 else 1
+                volumeSetPending = true
+                result.text = "音量：正在${if (ctrl == 0) "降低" else "增加"}…"
+                append("TX 设置音量：CMD=02 KEY=03 Ctrl=$ctrl（当前等级 $level）")
+                if (!ble.send(FactoryProtocol.setMusicVolume(ctrl))) {
+                    volumeSetPending = false
+                    setTile("音量", FAIL_TILE_COLOR)
+                    result.text = "音量：设置失败"
+                    append("音量设置 BLE 写入失败")
+                }
+            }
+            .setNegativeButton("取消") { _, _ ->
+                setTile("音量", 0xFFC8E6C9.toInt())
+                result.text = "音量：当前等级 $level"
+            }
+            .show()
     }
     private fun sendSetTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, week: Int, zone: Int) {
         if (!connected || testing) return
@@ -994,6 +1036,27 @@ class MainActivity : Activity(), BleTransport.Listener {
             }
             if (translationStarting && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_SYS_WORK) {
                 append("RX 翻译模式业务返回：${FactoryProtocol.hex(p.payload)}（忽略业务返回码）")
+                return@runOnUiThread
+            }
+            if (volumeQueryPending && p.cmd == FactoryProtocol.CMD_GET && p.key == FactoryProtocol.KEY_MUSIC_VOLUME) {
+                volumeQueryPending = false
+                val level = p.payload.firstOrNull()?.toInt()?.and(255)
+                if (level == null || level !in 1..10) {
+                    setTile("音量", FAIL_TILE_COLOR)
+                    result.text = "音量：返回等级异常"
+                    append("RX 音量等级异常：${FactoryProtocol.hex(p.payload)}")
+                } else {
+                    append("RX 当前音量等级：$level")
+                    showVolumeControlDialog(level)
+                }
+                return@runOnUiThread
+            }
+            if (volumeSetPending && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_MUSIC_VOLUME) {
+                volumeSetPending = false
+                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
+                setTile("音量", if (ok) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
+                result.text = if (ok) "音量：设置成功，请重新点击获取当前等级" else "音量：设置失败"
+                append("RX 音量设置结果：${if (ok) "成功" else "失败"}，${FactoryProtocol.hex(p.payload)}")
                 return@runOnUiThread
             }
             if (meetingPlaying && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
