@@ -104,6 +104,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var meetingPlayer: MeetingOpusPlayer? = null
     private var translationSender: TranslationOpusSender? = null
     private var translationMode = false
+    private var translationReturnLive = false
     private var translationStarting = false
     private val translationStartRunnable = Runnable {
         if (!translationMode || !connected) return@Runnable
@@ -118,8 +119,9 @@ class MainActivity : Activity(), BleTransport.Listener {
         meetingOpusFrames++
         meetingPlayer?.push(packet)
         if (meetingOpusFrames == 1L || meetingOpusFrames % 20L == 0L) {
-            result.text = "会议纪要播放中：已收 ${meetingOpusFrames} 帧 / ${meetingBleBytes} B"
-            append("5453 Opus 帧 ${meetingOpusFrames}，长度 ${packet.size} B，累计 ${meetingBlePackets} 包 / ${meetingBleBytes} B")
+            val label = if (translationReturnLive) "翻译模式回传" else "会议纪要"
+            result.text = "${label}播放中：已收 ${meetingOpusFrames} 帧 / ${meetingBleBytes} B"
+            append("$label 5453 Opus 帧 ${meetingOpusFrames}，长度 ${packet.size} B，累计 ${meetingBlePackets} 包 / ${meetingBleBytes} B")
         }
     }, { headerLen ->
         if (meetingOpusFrames == 0L || meetingOpusFrames % 100L == 0L) append("5453 识别到 ${headerLen} 字节 Opus 头")
@@ -128,6 +130,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (meetingLive && meetingBlePackets == 0L) {
             append("会议纪要：启动后 3 秒仍未收到 5453 数据流，请检查眼镜固件是否已烧录实时推流版本")
             result.text = "会议纪要：未收到 5453 数据"
+        }
+    }
+    private val translationReturnNoDataTimeout = Runnable {
+        if (translationReturnLive && meetingBlePackets == 0L) {
+            append("翻译模式回传：启动后 3 秒仍未收到 5453 数据流，请检查眼镜固件是否支持录音回传")
+            result.text = "翻译模式回传：未收到录音数据"
         }
     }
     private var meetingAwaitingAck = false
@@ -458,7 +466,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             return
         }
         if (name == "翻译模式") {
-            if (translationMode) stopTranslationMode("用户停止翻译模式") else startTranslationMode()
+            if (translationMode || translationReturnLive) stopTranslationMode("用户停止翻译模式") else showTranslationModeDialog()
             return
         }
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
@@ -968,11 +976,17 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (meetingBlePackets == 1L) append("收到 5453 数据：${data.size} B")
             meetingOpusParser.feed(data)
         }
+        if (translationReturnLive) {
+            meetingBlePackets++
+            meetingBleBytes += data.size
+            if (meetingBlePackets == 1L) append("翻译模式回传收到 5453 数据：${data.size} B")
+            meetingOpusParser.feed(data)
+        }
     }
     override fun frame(p: FactoryProtocol.Parsed) {
         runOnUiThread {
             if (handleOpsFrame(p)) return@runOnUiThread
-            if (translationMode && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
+            if (translationMode && !translationReturnLive && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
                 val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
                 translationSender?.onDeviceAck(ok)
                 if (!ok) result.text = "翻译模式：设备拒绝 Opus 数据"
@@ -1048,6 +1062,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun startTranslationMode() {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式")
+        if (translationReturnLive) stopTranslationMode("切换到翻译模式播放音频")
         translationSender?.stop()
         translationSender = TranslationOpusSender(this, ble) { message ->
             runOnUiThread {
@@ -1060,7 +1075,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         setTile("翻译模式", 0xFFFFE082.toInt())
         result.text = "翻译模式：已开启，1 秒后发送 Opus…"
         append("TX 翻译模式业务设置：CMD=02 KEY=08 Mode=02 Status=01")
-        if (!ble.send(FactoryProtocol.sysWork(2, 1))) {
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 1))) {
             translationStarting = false
             translationMode = false
             setTile("翻译模式", FAIL_TILE_COLOR)
@@ -1069,17 +1084,62 @@ class MainActivity : Activity(), BleTransport.Listener {
         handler.removeCallbacks(translationStartRunnable)
         handler.postDelayed(translationStartRunnable, 1000L)
     }
+    private fun showTranslationModeDialog() {
+        if (!connected) { error("请先连接设备"); return }
+        AlertDialog.Builder(this)
+            .setTitle("翻译模式")
+            .setItems(arrayOf("播放音频", "回传录音")) { _, which ->
+                if (which == 0) startTranslationMode() else startTranslationReturnMode()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+    private fun startTranslationReturnMode() {
+        if (!connected) { error("请先连接设备"); return }
+        if (meetingLive) stopMeetingLive("切换到翻译模式回传")
+        translationSender?.stop()
+        translationSender = null
+        meetingOpusParser.reset()
+        meetingBlePackets = 0L
+        meetingBleBytes = 0L
+        meetingOpusFrames = 0L
+        meetingPlayer?.stop()
+        meetingPlayer = MeetingOpusPlayer(
+            onError = { message -> runOnUiThread { append(message); result.text = message } },
+            onStats = { message -> runOnUiThread { append("翻译模式回传：$message") } }
+        ).also { it.start() }
+        translationMode = true
+        translationReturnLive = true
+        translationStarting = false
+        setTile("翻译模式", 0xFFFFE082.toInt())
+        result.text = "翻译模式：等待回传录音…"
+        append("TX 翻译模式业务设置：CMD=02 KEY=08 Mode=02 Status=01，手机端接收并播放录音")
+        handler.removeCallbacks(translationReturnNoDataTimeout)
+        handler.postDelayed(translationReturnNoDataTimeout, 3000L)
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 1))) {
+            stopTranslationMode("翻译模式回传启动指令发送失败")
+        }
+    }
     private fun stopTranslationMode(message: String) {
-        if (!translationMode && translationSender == null) return
+        if (!translationMode && !translationReturnLive && translationSender == null) return
         if (translationMode && connected) {
-            ble.send(FactoryProtocol.sysWork(2, 0))
+            ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 0))
             append("TX 翻译模式业务关闭：CMD=02 KEY=08 Mode=02 Status=00")
         }
         translationMode = false
+        val wasTranslationReturnLive = translationReturnLive
+        translationReturnLive = false
         translationStarting = false
         handler.removeCallbacks(translationStartRunnable)
+        handler.removeCallbacks(translationReturnNoDataTimeout)
         translationSender?.stop()
         translationSender = null
+        if (wasTranslationReturnLive) {
+            meetingOpusParser.reset()
+            meetingPlayer?.stopAndPlay()
+            meetingPlayer = null
+            append("翻译模式回传已停止；收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已解码播放 ${meetingOpusFrames} 帧")
+        }
         result.text = "翻译模式已停止"
         setTile("翻译模式", 0xFFC8E6C9.toInt())
         append(message)
