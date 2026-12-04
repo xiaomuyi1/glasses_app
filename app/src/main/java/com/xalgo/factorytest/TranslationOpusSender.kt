@@ -3,11 +3,9 @@ package com.xalgo.factorytest
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
-import com.theeasiestway.opus.Constants
-import com.theeasiestway.opus.Opus
 import java.io.InputStream
 
-/** Loops music_1.wav and sends [2-byte little-endian length][Opus data]. */
+/** Loops a prebuilt [2-byte little-endian length][Opus data] stream. */
 class TranslationOpusSender(
     context: Context,
     private val ble: BleTransport,
@@ -16,18 +14,31 @@ class TranslationOpusSender(
     private val appContext = context.applicationContext
     private val thread = HandlerThread("translation-opus-sender").also { it.start() }
     private val handler = Handler(thread.looper)
-    private val opus = Opus()
-    private var input: InputStream? = null
-    private var dataRemaining = 0L
+    private var frameInput: InputStream? = null
     private var running = false
     private var pendingFrame: ByteArray? = null
     private var frames = 0L
     private var bleWriteBusy = false
+    private var awaitingDeviceAck = false
+    private var packets = 0L
+    private var loops = 1L
+    private var sourceDurationMs = 0L
+    private var sourceCompleteFrames = 0L
+    private var lastPacketFrames = 0L
     private val ackPackets = ArrayDeque<ByteArray>()
     private val retryPackets = ArrayDeque<ByteArray>()
     private lateinit var retryPending: Runnable
+    private lateinit var ackTimeout: Runnable
 
     init {
+        ackTimeout = Runnable {
+            if (!running || !awaitingDeviceAck || ackPackets.isEmpty()) return@Runnable
+            val packet = ackPackets.removeFirst()
+            awaitingDeviceAck = false
+            retryPackets.addFirst(packet)
+            onState("翻译模式：Opus ACK 超时，100 ms 后重发当前数据")
+            scheduleRetry()
+        }
         retryPending = Runnable {
             if (!running || retryPackets.isEmpty()) return@Runnable
             if (bleWriteBusy) {
@@ -38,6 +49,7 @@ class TranslationOpusSender(
             }
             val packet = retryPackets.removeFirst()
             ackPackets.addFirst(packet)
+            awaitingDeviceAck = true
             sendPacket(packet, isRetry = true)
         }
     }
@@ -45,19 +57,21 @@ class TranslationOpusSender(
     fun start(): Boolean {
         if (running) return true
         return try {
-            opus.encoderInit(Constants.SampleRate._16000(), Constants.Channels.mono(), Constants.Application.audio())
-            // Match the V3.01 firmware encoder profile: 32 kbps, complexity 1.
-            opus.encoderSetBitrate(Constants.Bitrate.instance(32000))
-            opus.encoderSetComplexity(Constants.Complexity.instance(1))
-            input = appContext.resources.openRawResource(R.raw.music_1)
-            skipWaveHeader(input!!)
+            frameInput = appContext.resources.openRawResource(R.raw.translation_audio_frames)
+            sourceCompleteFrames = SOURCE_FRAME_COUNT
+            sourceDurationMs = sourceCompleteFrames * FRAME_DURATION_MS
             running = true
             frames = 0L
+            packets = 0L
+            loops = 1L
+            lastPacketFrames = 0L
             pendingFrame = null
             bleWriteBusy = false
+            awaitingDeviceAck = false
             ackPackets.clear()
             retryPackets.clear()
-            onState("翻译模式：开始循环发送 Opus")
+            val effectiveDurationMs = sourceCompleteFrames * FRAME_DURATION_MS
+            onState("翻译模式：开始循环发送 Opus（每轮约 ${effectiveDurationMs / 1000.0f} 秒，${sourceCompleteFrames} 帧；原 WAV ${sourceDurationMs / 1000.0f} 秒）")
             handler.post(sendNext)
             true
         } catch (e: Exception) {
@@ -71,12 +85,17 @@ class TranslationOpusSender(
         running = false
         pendingFrame = null
         bleWriteBusy = false
+        awaitingDeviceAck = false
+        packets = 0L
+        loops = 1L
+        sourceDurationMs = 0L
+        sourceCompleteFrames = 0L
+        lastPacketFrames = 0L
         ackPackets.clear()
         retryPackets.clear()
         handler.removeCallbacksAndMessages(null)
-        try { input?.close() } catch (_: Exception) { }
-        input = null
-        try { opus.encoderRelease() } catch (_: Exception) { }
+        try { frameInput?.close() } catch (_: Exception) { }
+        frameInput = null
         onState("翻译模式：已停止")
     }
 
@@ -85,10 +104,17 @@ class TranslationOpusSender(
         handler.post {
             if (!running || ackPackets.isEmpty()) return@post
             val packet = ackPackets.removeFirst()
+            handler.removeCallbacks(ackTimeout)
+            awaitingDeviceAck = false
             if (!success) {
                 retryPackets.addFirst(packet)
                 onState("翻译模式：Opus ACK 失败，100 ms 后重发当前数据")
                 scheduleRetry()
+            } else if (retryPackets.isEmpty()) {
+                // The device ACK is the flow-control signal.  A successful
+                // ACK means the whole MTU-sized packet was accepted, so send
+                // the next packet immediately.
+                handler.post(sendNext)
             }
         }
     }
@@ -102,15 +128,16 @@ class TranslationOpusSender(
     private val sendNext = object : Runnable {
         override fun run() {
             if (!running) return
-            if (bleWriteBusy || retryPackets.isNotEmpty()) return
+            if (bleWriteBusy || awaitingDeviceAck || retryPackets.isNotEmpty()) return
             try {
-                // Keep the complete protocol frame within one ATT write whenever
-                // possible.  If MTU negotiation was unavailable, an Opus frame
-                // is normally larger than the 20-byte default ATT value; still
-                // send that single frame and let BleTransport fragment it.
+                // Fill one protocol packet up to the negotiated ATT payload
+                // size. Each item is [OpusLen LE:2][Opus data]. The glasses
+                // ACK the complete packet, providing back-pressure.
                 val maxPayload = (ble.maxWritePayload() - PROTOCOL_OVERHEAD).coerceAtLeast(2)
                 val batch = java.io.ByteArrayOutputStream(maxPayload)
                 var batchFrames = 0L
+                var minFrameBytes = Int.MAX_VALUE
+                var maxFrameBytes = 0
                 while (batch.size() < maxPayload) {
                     val frame = pendingFrame ?: encodeNextFrame()
                     if (batchFrames > 0L && batch.size() + frame.size > maxPayload) {
@@ -120,14 +147,22 @@ class TranslationOpusSender(
                     batch.write(frame)
                     pendingFrame = null
                     batchFrames++
+                    val opusBytes = frame.size - 2
+                    minFrameBytes = minOf(minFrameBytes, opusBytes)
+                    maxFrameBytes = maxOf(maxFrameBytes, opusBytes)
                     frames++
                     if (batch.size() >= maxPayload) break
                 }
                 if (batchFrames == 0L) throw IllegalStateException("Opus 帧编码失败")
                 val packet = FactoryProtocol.audioStream(batch.toByteArray())
+                packets++
+                lastPacketFrames = batchFrames
                 ackPackets.addLast(packet)
+                awaitingDeviceAck = true
                 sendPacket(packet, isRetry = false)
-                if (frames == batchFrames || frames % 50L < batchFrames) onState("翻译模式：已发送 $frames 帧")
+                if (packets == 1L || packets % 10L == 0L) {
+                    onState("翻译模式：第 ${packets} 包，${batch.size()} B，含 ${batchFrames} 帧，Opus 长度 ${minFrameBytes}~${maxFrameBytes} B；累计 ${frames} 帧；第 ${loops} 轮")
+                }
             } catch (e: Exception) {
                 onState("翻译模式发送异常：${e.message ?: e.javaClass.simpleName}")
                 stop()
@@ -135,7 +170,7 @@ class TranslationOpusSender(
         }
     }
 
-    /** Serialize ATT writes, but do not wait for the device ACK before sending the next packet. */
+    /** Serialize ATT writes; the device ACK releases the next audio packet. */
     private fun sendPacket(packet: ByteArray, isRetry: Boolean) {
         if (!running || bleWriteBusy) return
         bleWriteBusy = true
@@ -144,16 +179,24 @@ class TranslationOpusSender(
                 bleWriteBusy = false
                 if (!running) return@post
                 if (!ok) {
+                    handler.removeCallbacks(ackTimeout)
                     if (isRetry && ackPackets.firstOrNull() === packet) ackPackets.removeFirst()
                     else ackPackets.remove(packet)
+                    awaitingDeviceAck = false
                     retryPackets.addFirst(packet)
                     scheduleRetry()
                 }
-                // BLE write completion is enough to continue. ACK is only
-                // used to remove a packet or trigger the 100 ms retry path.
-                if (ok) {
-                    if (retryPackets.isEmpty()) handler.post(sendNext)
-                    else scheduleRetry()
+                // A successful GATT write only means the packet reached the
+                // phone's BLE stack.  The next frame is released by
+                // onDeviceAck() after the glasses accept this frame.
+                if (ok && awaitingDeviceAck && ackPackets.firstOrNull() === packet) {
+                    handler.postDelayed(ackTimeout, ACK_TIMEOUT_MS)
+                }
+                // Some devices can send the protocol ACK before Android reports
+                // the GATT write callback. In that case onDeviceAck() already
+                // released the packet; continue once the ATT write is done.
+                if (ok && !awaitingDeviceAck && retryPackets.isEmpty()) {
+                    handler.post(sendNext)
                 }
             }
         }
@@ -162,81 +205,37 @@ class TranslationOpusSender(
     }
 
     private companion object {
+        const val FRAME_DURATION_MS = 20L
         const val PROTOCOL_OVERHEAD = 10 // BB/status/index/length/cmd/key/CRC
+        const val ACK_TIMEOUT_MS = 300L
+        const val SOURCE_FRAME_COUNT = 201L
+        const val MAX_OPUS_FRAME_SIZE = 1500
     }
 
+    /** Read one complete prebuilt [length][Opus] item; never split it here. */
     private fun encodeNextFrame(): ByteArray {
-        val pcm = readMonoFrame() ?: run {
-            input?.close()
-            input = appContext.resources.openRawResource(R.raw.music_1)
-            skipWaveHeader(input!!)
-            readMonoFrame()
-        } ?: throw IllegalStateException("music_1.wav 没有可用 PCM")
-        val pcmBytes = ByteArray(pcm.size * 2)
-        for (i in pcm.indices) {
-            pcmBytes[i * 2] = pcm[i].toByte()
-            pcmBytes[i * 2 + 1] = (pcm[i].toInt() ushr 8).toByte()
+        val source = frameInput ?: throw IllegalStateException("Opus 帧资源未打开")
+        val lo = source.read()
+        if (lo < 0) {
+            source.close()
+            frameInput = appContext.resources.openRawResource(R.raw.translation_audio_frames)
+            loops++
+            onState("翻译模式：开始第 ${loops} 轮音频")
+            return encodeNextFrame()
         }
-        val encoded = opus.encode(pcmBytes, Constants.FrameSize._320())
-            ?: throw IllegalStateException("Opus 编码返回空数据")
-        if (encoded.isEmpty() || encoded.size > 0xFFFF) throw IllegalStateException("Opus 帧长度异常：${encoded.size}")
-        return ByteArray(encoded.size + 2).also {
-            it[0] = encoded.size.toByte()
-            it[1] = (encoded.size ushr 8).toByte()
-            encoded.copyInto(it, 2)
+        val hi = source.read()
+        if (hi < 0) throw IllegalStateException("Opus 帧长度不完整")
+        val len = lo or (hi shl 8)
+        if (len <= 0 || len > MAX_OPUS_FRAME_SIZE) throw IllegalStateException("Opus 帧长度异常：${len}")
+        val frame = ByteArray(len + 2)
+        frame[0] = lo.toByte(); frame[1] = hi.toByte()
+        var off = 0
+        while (off < len) {
+            val n = source.read(frame, off + 2, len - off)
+            if (n <= 0) throw IllegalStateException("Opus 帧数据不完整")
+            off += n
         }
+        return frame
     }
 
-    /** Return exactly 320 signed 16-bit mono samples, matching V3.01's Opus input. */
-    private fun readMonoFrame(): ShortArray? {
-        val source = input ?: return null
-        val stereo = ByteArray(320 * 4)
-        var offset = 0
-        while (offset < stereo.size) {
-            val n = source.read(stereo, offset, stereo.size - offset)
-            if (n < 0) return if (offset == 0) null else null
-            if (n == 0) continue
-            offset += n
-        }
-        val mono = ShortArray(320)
-        for (i in 0 until 320) {
-            val left = (stereo[i * 4].toInt() and 255) or ((stereo[i * 4 + 1].toInt() and 255) shl 8)
-            val right = (stereo[i * 4 + 2].toInt() and 255) or ((stereo[i * 4 + 3].toInt() and 255) shl 8)
-            val l = if (left and 0x8000 != 0) left - 65536 else left
-            val r = if (right and 0x8000 != 0) right - 65536 else right
-            val sample = ((l + r) / 2).coerceIn(-32768, 32767)
-            mono[i] = sample.toShort()
-        }
-        return mono
-    }
-
-    private fun skipWaveHeader(source: InputStream) {
-        val header = ByteArray(12)
-        readFully(source, header)
-        if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" || String(header, 8, 4, Charsets.US_ASCII) != "WAVE") {
-            throw IllegalArgumentException("不是有效 WAV 文件")
-        }
-        while (true) {
-            val chunk = ByteArray(8)
-            readFully(source, chunk)
-            val id = String(chunk, 0, 4, Charsets.US_ASCII)
-            val size = (chunk[4].toLong() and 255) or ((chunk[5].toLong() and 255) shl 8) or
-                ((chunk[6].toLong() and 255) shl 16) or ((chunk[7].toLong() and 255) shl 24)
-            if (id == "data") {
-                dataRemaining = size
-                return
-            }
-            var skip = size + (size and 1L)
-            while (skip > 0) skip -= source.skip(skip)
-        }
-    }
-
-    private fun readFully(source: InputStream, buffer: ByteArray) {
-        var offset = 0
-        while (offset < buffer.size) {
-            val n = source.read(buffer, offset, buffer.size - offset)
-            if (n <= 0) throw IllegalArgumentException("WAV 文件头不完整")
-            offset += n
-        }
-    }
 }

@@ -218,7 +218,9 @@ class BleTransport(private val context: Context, private val listener: Listener)
             handler.post {
                 if (g !== gatt) return@post
                 if (s != BluetoothGatt.GATT_SUCCESS) { connectionFailed("服务发现失败: $s"); return@post }
-                mtuNegotiating = try { g.requestMtu(247) } catch (_: Exception) { false }
+                // Ask for the Android/BLE maximum. The controller may return
+                // a smaller value; writeChunkSize is set from that callback.
+                mtuNegotiating = try { g.requestMtu(517) } catch (_: Exception) { false }
                 if (!mtuNegotiating) setup(g)
             }
         }
