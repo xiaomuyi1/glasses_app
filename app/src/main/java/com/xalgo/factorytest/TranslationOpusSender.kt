@@ -3,13 +3,15 @@ package com.xalgo.factorytest
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import java.io.InputStream
 
 /** Loops a prebuilt [2-byte little-endian length][Opus data] stream. */
 class TranslationOpusSender(
     context: Context,
     private val ble: BleTransport,
-    private val onState: (String) -> Unit = {}
+    private val onState: (String) -> Unit = {},
+    private val onOpusFrame: ((ByteArray) -> Unit)? = null
 ) {
     private val appContext = context.applicationContext
     private val thread = HandlerThread("translation-opus-sender").also { it.start() }
@@ -25,6 +27,10 @@ class TranslationOpusSender(
     private var sourceDurationMs = 0L
     private var sourceCompleteFrames = 0L
     private var lastPacketFrames = 0L
+    private var framesInLoop = 0L
+    private var loopBoundaryPending = false
+    private var packetEndsLoop = false
+    private var nextSendAtMs = 0L
     private val ackPackets = ArrayDeque<ByteArray>()
     private val retryPackets = ArrayDeque<ByteArray>()
     private lateinit var retryPending: Runnable
@@ -65,6 +71,10 @@ class TranslationOpusSender(
             packets = 0L
             loops = 1L
             lastPacketFrames = 0L
+            framesInLoop = 0L
+            loopBoundaryPending = false
+            packetEndsLoop = false
+            nextSendAtMs = 0L
             pendingFrame = null
             bleWriteBusy = false
             awaitingDeviceAck = false
@@ -91,6 +101,10 @@ class TranslationOpusSender(
         sourceDurationMs = 0L
         sourceCompleteFrames = 0L
         lastPacketFrames = 0L
+        framesInLoop = 0L
+        loopBoundaryPending = false
+        packetEndsLoop = false
+        nextSendAtMs = 0L
         ackPackets.clear()
         retryPackets.clear()
         handler.removeCallbacksAndMessages(null)
@@ -111,10 +125,9 @@ class TranslationOpusSender(
                 onState("翻译模式：Opus ACK 失败，100 ms 后重发当前数据")
                 scheduleRetry()
             } else if (retryPackets.isEmpty()) {
-                // The device ACK is the flow-control signal.  A successful
-                // ACK means the whole MTU-sized packet was accepted, so send
-                // the next packet immediately.
-                handler.post(sendNext)
+                // The device ACK is the flow-control signal. Leave 10 ms
+                // between normal MTU packets and 1 s between audio loops.
+                scheduleNextAfter(if (packetEndsLoop) LOOP_GAP_MS else PACKET_GAP_MS)
             }
         }
     }
@@ -125,11 +138,32 @@ class TranslationOpusSender(
         handler.postDelayed(retryPending, 100L)
     }
 
+    private fun scheduleNextAfter(delayMs: Long) {
+        if (!running) return
+        val target = SystemClock.uptimeMillis() + delayMs
+        nextSendAtMs = maxOf(nextSendAtMs, target)
+        handler.removeCallbacks(sendNext)
+        handler.postDelayed(sendNext, (nextSendAtMs - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+    }
+
     private val sendNext = object : Runnable {
         override fun run() {
             if (!running) return
+            val waitMs = nextSendAtMs - SystemClock.uptimeMillis()
+            if (waitMs > 0L) {
+                handler.postDelayed(this, waitMs)
+                return
+            }
             if (bleWriteBusy || awaitingDeviceAck || retryPackets.isNotEmpty()) return
             try {
+                if (loopBoundaryPending) {
+                    frameInput?.close()
+                    frameInput = appContext.resources.openRawResource(R.raw.translation_audio_frames)
+                    loops++
+                    framesInLoop = 0L
+                    loopBoundaryPending = false
+                    onState("翻译模式：开始第 ${loops} 轮音频")
+                }
                 // Fill one protocol packet up to the negotiated ATT payload
                 // size. Each item is [OpusLen LE:2][Opus data]. The glasses
                 // ACK the complete packet, providing back-pressure.
@@ -151,12 +185,18 @@ class TranslationOpusSender(
                     minFrameBytes = minOf(minFrameBytes, opusBytes)
                     maxFrameBytes = maxOf(maxFrameBytes, opusBytes)
                     frames++
+                    framesInLoop++
+                    if (framesInLoop >= SOURCE_FRAME_COUNT) {
+                        loopBoundaryPending = true
+                    }
+                    if (loopBoundaryPending) break
                     if (batch.size() >= maxPayload) break
                 }
                 if (batchFrames == 0L) throw IllegalStateException("Opus 帧编码失败")
                 val packet = FactoryProtocol.audioStream(batch.toByteArray())
                 packets++
                 lastPacketFrames = batchFrames
+                packetEndsLoop = loopBoundaryPending
                 ackPackets.addLast(packet)
                 awaitingDeviceAck = true
                 sendPacket(packet, isRetry = false)
@@ -196,7 +236,7 @@ class TranslationOpusSender(
                 // the GATT write callback. In that case onDeviceAck() already
                 // released the packet; continue once the ATT write is done.
                 if (ok && !awaitingDeviceAck && retryPackets.isEmpty()) {
-                    handler.post(sendNext)
+                    scheduleNextAfter(if (packetEndsLoop) LOOP_GAP_MS else PACKET_GAP_MS)
                 }
             }
         }
@@ -208,6 +248,8 @@ class TranslationOpusSender(
         const val FRAME_DURATION_MS = 20L
         const val PROTOCOL_OVERHEAD = 10 // BB/status/index/length/cmd/key/CRC
         const val ACK_TIMEOUT_MS = 300L
+        const val PACKET_GAP_MS = 10L
+        const val LOOP_GAP_MS = 1000L
         const val SOURCE_FRAME_COUNT = 201L
         const val MAX_OPUS_FRAME_SIZE = 1500
     }
@@ -235,6 +277,9 @@ class TranslationOpusSender(
             if (n <= 0) throw IllegalStateException("Opus 帧数据不完整")
             off += n
         }
+        // Notify the caller once for each source frame. Retries reuse the
+        // already-built packet and therefore do not create duplicate captures.
+        onOpusFrame?.invoke(frame.copyOfRange(2, frame.size))
         return frame
     }
 

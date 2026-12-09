@@ -56,6 +56,11 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var activeTile = ""
     private var volumeQueryPending = false
     private var volumeSetPending = false
+    private var volumePendingCtrl = -1
+    private var volumeCurrentLevel = 0
+    private var volumeDialog: AlertDialog? = null
+    private var volumeLevelLabel: TextView? = null
+    private var volumeLevelBars: Array<TextView>? = null
     private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
     private var speakerDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
@@ -104,6 +109,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var meetingBleBytes = 0L
     private var meetingOpusFrames = 0L
     private var meetingPlayer: MeetingOpusPlayer? = null
+    private var opusRecorder: OpusFrameRecorder? = null
     private var translationSender: TranslationOpusSender? = null
     private var translationMode = false
     private var translationReturnLive = false
@@ -114,11 +120,13 @@ class MainActivity : Activity(), BleTransport.Listener {
         result.text = "翻译模式：开始发送 Opus…"
         if (translationSender?.start() != true) {
             translationMode = false
+            closeOpusRecorder()
             setTile("翻译模式", FAIL_TILE_COLOR)
         }
     }
     private val meetingOpusParser = MeetingOpusParser({ packet ->
         meetingOpusFrames++
+        opusRecorder?.appendFrame(packet)
         meetingPlayer?.push(packet)
         if (meetingOpusFrames == 1L || meetingOpusFrames % 20L == 0L) {
             val label = if (translationReturnLive) "翻译模式回传" else "会议纪要"
@@ -568,7 +576,7 @@ class MainActivity : Activity(), BleTransport.Listener {
 
     private fun startVolumeControl() {
         if (!connected) { error("请先扫描并连接眼镜"); return }
-        if (volumeQueryPending || volumeSetPending) return
+        if (volumeQueryPending || volumeSetPending || volumeDialog?.isShowing == true) return
         activeTile = "音量"
         setTile("音量", 0xFFFFE082.toInt())
         result.text = "音量：正在获取当前等级…"
@@ -583,26 +591,78 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
 
     private fun showVolumeControlDialog(level: Int) {
-        AlertDialog.Builder(this)
+        volumeCurrentLevel = level
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(4))
+            addView(tv("当前音量等级：$level（范围 1～10）", 15f).apply {
+                setTextColor(Color.BLACK)
+                gravity = Gravity.CENTER
+                volumeLevelLabel = this
+            })
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("音量控制")
-            .setMessage("当前音量等级：$level（范围 1～10）")
-            .setItems(arrayOf("降低一级（0）", "增加一级（1）")) { _, which ->
-                val ctrl = if (which == 0) 0 else 1
-                volumeSetPending = true
-                result.text = "音量：正在${if (ctrl == 0) "降低" else "增加"}…"
-                append("TX 设置音量：CMD=02 KEY=03 Ctrl=$ctrl（当前等级 $level）")
-                if (!ble.send(FactoryProtocol.setMusicVolume(ctrl))) {
-                    volumeSetPending = false
-                    setTile("音量", FAIL_TILE_COLOR)
-                    result.text = "音量：设置失败"
-                    append("音量设置 BLE 写入失败")
+            .setView(box)
+            .setPositiveButton("关闭") { _, _ ->
+                setTile("音量", 0xFFC8E6C9.toInt())
+                result.text = "音量：当前等级 $volumeCurrentLevel"
+            }
+            .create()
+        volumeDialog = dialog
+        dialog.setCancelable(false)
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.setOnDismissListener {
+            volumeDialog = null
+            volumeLevelLabel = null
+            volumeLevelBars = null
+            volumePendingCtrl = -1
+            volumeSetPending = false
+        }
+
+        fun sendVolumeChange(ctrl: Int) {
+            volumeSetPending = true
+            volumePendingCtrl = ctrl
+            result.text = "音量：正在${if (ctrl == 0) "降低" else "增加"}…"
+            append("TX 设置音量：CMD=02 KEY=03 Ctrl=$ctrl（当前等级 $level）")
+            if (!ble.send(FactoryProtocol.setMusicVolume(ctrl))) {
+                volumeSetPending = false
+                volumePendingCtrl = -1
+                setTile("音量", FAIL_TILE_COLOR)
+                result.text = "音量：设置失败"
+                append("音量设置 BLE 写入失败")
+            }
+        }
+        val bars = Array(10) { index ->
+            TextView(this).apply {
+                background = volumeBarBackground(index < level)
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(30)).apply {
+                    setMargins(dp(2), dp(8), dp(2), dp(12))
                 }
             }
-            .setNegativeButton("取消") { _, _ ->
-                setTile("音量", 0xFFC8E6C9.toInt())
-                result.text = "音量：当前等级 $level"
-            }
-            .show()
+        }
+        volumeLevelBars = bars
+        box.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            bars.forEach { addView(it) }
+        })
+        box.addView(button("降低一级（0）") { sendVolumeChange(0) }, LinearLayout.LayoutParams(-1, dp(46)))
+        box.addView(button("增加一级（1）") { sendVolumeChange(1) }, LinearLayout.LayoutParams(-1, dp(46)))
+        dialog.show()
+    }
+
+    private fun volumeBarBackground(on: Boolean) = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(4).toFloat()
+        setColor(if (on) 0xFF43A047.toInt() else 0xFFD7DDE0.toInt())
+        setStroke(dp(1), if (on) 0xFF2E7D32.toInt() else 0xFF9EA7AD.toInt())
+    }
+
+    private fun updateVolumeIndicator(level: Int) {
+        val safe = level.coerceIn(1, 10)
+        volumeLevelBars?.forEachIndexed { index, bar -> bar.background = volumeBarBackground(index < safe) }
+        volumeLevelLabel?.text = "当前音量等级：$safe（范围 1～10）"
     }
     private fun sendSetTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, week: Int, zone: Int) {
         if (!connected || testing) return
@@ -1054,9 +1114,14 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (volumeSetPending && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_MUSIC_VOLUME) {
                 volumeSetPending = false
                 val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
-                setTile("音量", if (ok) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
-                result.text = if (ok) "音量：设置成功，请重新点击获取当前等级" else "音量：设置失败"
+                if (ok && volumePendingCtrl in 0..1) {
+                    volumeCurrentLevel = (volumeCurrentLevel + if (volumePendingCtrl == 1) 1 else -1).coerceIn(1, 10)
+                    updateVolumeIndicator(volumeCurrentLevel)
+                }
+                setTile("音量", if (ok) 0xFFFFE082.toInt() else FAIL_TILE_COLOR)
+                result.text = if (ok) "音量：当前等级 $volumeCurrentLevel" else "音量：设置失败"
                 append("RX 音量设置结果：${if (ok) "成功" else "失败"}，${FactoryProtocol.hex(p.payload)}")
+                volumePendingCtrl = -1
                 return@runOnUiThread
             }
             if (meetingPlaying && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
@@ -1087,6 +1152,11 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun showMeetingDialog() { showOpsDialogInternal(true) }
     private fun startMeetingLive() {
         if (!connected) { error("请先连接设备"); return }
+        closeOpusRecorder()
+        opusRecorder = try { OpusFrameRecorder(this, "meeting") } catch (e: Exception) {
+            append("会议纪要 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
+            null
+        }
         meetingOpusParser.reset()
         meetingBlePackets = 0L
         meetingBleBytes = 0L
@@ -1113,6 +1183,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         meetingOpusParser.reset()
         meetingPlayer?.stopAndPlay()
         meetingPlayer = null
+        val saved = closeOpusRecorder()
         // Close the active business mode with the same mode value and status=0.
         // Protocol 2.2.4: meeting mode is Mode=0x05; there is no separate
         // stop mode (7/9 are not valid close commands in V3.02).
@@ -1121,18 +1192,24 @@ class MainActivity : Activity(), BleTransport.Listener {
         result.text = "会议纪要已停止"
         setTile("会议纪要", 0xFFC8E6C9.toInt())
         append("$message；5453 收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已实时解码播放 ${meetingOpusFrames} 帧")
+        if (saved != null) append("会议纪要 Opus 已保存：${saved.absolutePath}")
     }
     private fun startTranslationMode() {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式")
         if (translationReturnLive) stopTranslationMode("切换到翻译模式播放音频")
+        closeOpusRecorder()
+        opusRecorder = try { OpusFrameRecorder(this, "translation") } catch (e: Exception) {
+            append("翻译模式 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
+            null
+        }
         translationSender?.stop()
-        translationSender = TranslationOpusSender(this, ble) { message ->
+        translationSender = TranslationOpusSender(this, ble, { message ->
             runOnUiThread {
                 append(message)
                 if (translationMode) result.text = message
             }
-        }
+        }, { frame -> opusRecorder?.appendFrame(frame) })
         translationMode = true
         translationStarting = true
         setTile("翻译模式", 0xFFFFE082.toInt())
@@ -1141,6 +1218,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 1))) {
             translationStarting = false
             translationMode = false
+            closeOpusRecorder()
             setTile("翻译模式", FAIL_TILE_COLOR)
             return
         }
@@ -1160,6 +1238,11 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun startTranslationReturnMode() {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式回传")
+        closeOpusRecorder()
+        opusRecorder = try { OpusFrameRecorder(this, "translation") } catch (e: Exception) {
+            append("翻译模式回传 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
+            null
+        }
         translationSender?.stop()
         translationSender = null
         meetingOpusParser.reset()
@@ -1203,9 +1286,45 @@ class MainActivity : Activity(), BleTransport.Listener {
             meetingPlayer = null
             append("翻译模式回传已停止；收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已解码播放 ${meetingOpusFrames} 帧")
         }
+        val saved = closeOpusRecorder()
+        if (saved != null) {
+            append("翻译模式 Opus 已保存：${saved.absolutePath}")
+            if (wasTranslationReturnLive) showTranslationRecordingPath(saved)
+        }
         result.text = "翻译模式已停止"
         setTile("翻译模式", 0xFFC8E6C9.toInt())
         append(message)
+    }
+
+    /** Show the location of a translated recording after the return stream is stopped. */
+    private fun showTranslationRecordingPath(saved: File) {
+        val playable = File(saved.parentFile, "${saved.nameWithoutExtension}_playable.opus")
+        val text = "音频文件已保存\n\n原始录音：${saved.absolutePath}\n可播放文件：${playable.absolutePath}"
+        runOnUiThread {
+            if (isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)) return@runOnUiThread
+            AlertDialog.Builder(this)
+                .setTitle("翻译模式录音保存提示")
+                .setMessage(text)
+                .setPositiveButton("确定", null)
+                .show()
+        }
+    }
+
+    private fun closeOpusRecorder(): File? {
+        val recorder = opusRecorder ?: return null
+        opusRecorder = null
+        val file = recorder.file
+        val frames = recorder.frameCount()
+        val bytes = recorder.opusBytes()
+        recorder.close()
+        return if (frames > 0L) {
+            append("可播放 Opus 已保存：${recorder.playableFile.absolutePath}")
+            file
+        } else {
+            file.delete()
+            recorder.playableFile.delete()
+            null
+        }
     }
     private fun showOpsDialog() { showOpsDialogInternal(false) }
     private fun showOpsDialogInternal(meeting: Boolean) {
@@ -1756,5 +1875,5 @@ class MainActivity : Activity(), BleTransport.Listener {
         batteryDialog?.show()
     }
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");stopTranslationMode("页面关闭");stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    override fun onDestroy(){scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
