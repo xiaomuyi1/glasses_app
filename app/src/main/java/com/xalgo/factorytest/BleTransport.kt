@@ -9,7 +9,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import java.util.UUID
 
 class BleTransport(private val context: Context, private val listener: Listener) {
@@ -45,14 +44,8 @@ class BleTransport(private val context: Context, private val listener: Listener)
     /** True when 0x5451 advertises Write Without Response. */
     var writeNoResponseSupported = false
         private set
-    private var chunkStartedAt = 0L
-    private var chunkCount = 0
-    private var chunkMaxGapMs = 0L
-    private var lastChunkAt = 0L
-    private var lastPacketDoneAt = 0L
     private val writeTimeout = Runnable {
         if (writing != null) {
-            TranslationTrace.log("BLE write timeout 3000ms, disconnecting (bytes=${writing?.bytes?.size})")
             close()
             listener.status("BLE 写入超时，已断开", false)
         }
@@ -149,18 +142,6 @@ class BleTransport(private val context: Context, private val listener: Listener)
         val c = write
         val chunkEnd = minOf(next.offset + writeChunkSize, next.bytes.size)
         val chunk = next.bytes.copyOfRange(next.offset, chunkEnd)
-        val now = SystemClock.elapsedRealtime()
-        if (next.offset == 0) {
-            chunkStartedAt = now
-            chunkCount = 0
-            chunkMaxGapMs = 0L
-        }
-        if (lastChunkAt != 0L) {
-            val gap = now - lastChunkAt
-            if (gap > chunkMaxGapMs) chunkMaxGapMs = gap
-        }
-        lastChunkAt = now
-        chunkCount++
         // Audio streaming uses write-without-response: the 0x5452 ACK carries
         // the real flow control, and WRITE_TYPE_DEFAULT occasionally waits
         // ~1 s for an ATT response, which starves the device FIFO.
@@ -200,13 +181,6 @@ class BleTransport(private val context: Context, private val listener: Listener)
             return
         }
         writing = null
-        val now = SystemClock.elapsedRealtime()
-        val sincePrev = if (lastPacketDoneAt == 0L) 0L else now - lastPacketDoneAt
-        TranslationTrace.log(
-            "BLE pkt ok=$success bytes=${sent.bytes.size} chunks=$chunkCount " +
-                "took=${now - chunkStartedAt}ms maxChunkGap=${chunkMaxGapMs}ms sincePrev=${sincePrev}ms chunkSize=$writeChunkSize"
-        )
-        lastPacketDoneAt = now
         if (!success && sent.callback == null) listener.error("BLE 写入失败")
         sent.callback?.invoke(success)
         pumpWrites()
@@ -222,7 +196,6 @@ class BleTransport(private val context: Context, private val listener: Listener)
         if (write == null || notify == null || fileNotify == null) { connectionFailed("未找到 5450 服务或 5451/5452/5454 特征"); return }
         val props = write?.properties ?: 0
         writeNoResponseSupported = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        TranslationTrace.log("WRITE char props=0x${props.toString(16)} noResponseSupported=$writeNoResponseSupported")
         val descriptor = notify.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
         val fileDescriptor = fileNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
         val audioDescriptor = audioNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
@@ -262,11 +235,9 @@ class BleTransport(private val context: Context, private val listener: Listener)
             handler.post {
                 if (g !== gatt) return@post
                 if (new == BluetoothProfile.STATE_CONNECTED) {
-                    TranslationTrace.log("BLE connected $g")
                     listener.status("已连接，正在发现服务…", false)
                     if (!g.discoverServices()) connectionFailed("服务发现启动失败")
                 } else if (new == BluetoothProfile.STATE_DISCONNECTED) {
-                    TranslationTrace.log("BLE disconnected status=$s")
                     close()
                     listener.status("设备已断开", false)
                 }
@@ -287,7 +258,6 @@ class BleTransport(private val context: Context, private val listener: Listener)
                 if (g !== gatt || !mtuNegotiating) return@post
                 mtuNegotiating = false
                 if (status == BluetoothGatt.GATT_SUCCESS) writeChunkSize = (mtu - 3).coerceAtLeast(20)
-                TranslationTrace.log("MTU=$mtu status=$status chunk=$writeChunkSize")
                 setup(g)
             }
         }

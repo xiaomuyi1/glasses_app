@@ -34,15 +34,6 @@ class TranslationOpusSender(
     private val ackPackets = ArrayDeque<ByteArray>()
     private val retryPackets = ArrayDeque<ByteArray>()
     private lateinit var retryPending: Runnable
-    // Diagnostics for the on-device "why does it stutter" question.
-    private val sentAtMs = HashMap<ByteArray, Long>()
-    private var prevSendAtMs = 0L
-    private var maxGapMs = 0L
-    private var gapSumMs = 0L
-    private var gapSamples = 0L
-    private var retryAttempts = 0L
-    private var ackFailures = 0L
-    private var maxAckLatencyMs = -1L
     private var lastSendAtMs = 0L
     // Pacing clock: audio time handed to the device may lead realtime by at
     // most PACE_LEAD_MS, which keeps the device FIFO fed without overflowing it.
@@ -71,8 +62,6 @@ class TranslationOpusSender(
             }
             val packet = retryPackets.removeFirst()
             ackPackets.addFirst(packet)
-            retryAttempts++
-            TranslationTrace.log("RETRY #${retryAttempts} resend ${packet.size} B, inFlight=${ackPackets.size}")
             sendPacket(packet, isRetry = true)
             // Never strand further queued packets: keep the retry chain alive.
             if (retryPackets.isNotEmpty()) scheduleRetry(RETRY_DELAY_ACK_FAILED_MS)
@@ -85,24 +74,13 @@ class TranslationOpusSender(
             if (!running) return
             val now = SystemClock.elapsedRealtime()
             val gap = if (lastSendAtMs == 0L) 0L else now - lastSendAtMs
-            if (gap >= STALL_WARN_MS) {
-                TranslationTrace.log(
-                    "STALL no packet for ${gap}ms: inFlight=${ackPackets.size} retryQueued=${retryPackets.size} " +
-                        "writeBusy=$bleWriteBusy packets=$packets frames=$frames ackFailures=$ackFailures retries=$retryAttempts"
-                )
-            }
             if (gap >= STALL_RECOVER_MS && !bleWriteBusy) {
                 when {
-                    retryPackets.isNotEmpty() -> {
-                        TranslationTrace.log("RECOVER kick ${retryPackets.size} queued retr${if (retryPackets.size == 1) "y" else "ies"}")
-                        scheduleRetry(0L)
-                    }
+                    retryPackets.isNotEmpty() -> scheduleRetry(0L)
                     ackPackets.size >= MAX_IN_FLIGHT_PACKETS -> {
                         // ACK never came for the whole window: drop it and resync
                         // instead of sitting silent forever.
-                        TranslationTrace.log("RECOVER drop stuck window ${ackPackets.size} packets")
                         ackPackets.clear()
-                        sentAtMs.clear()
                         paceStartMs = 0L
                         audioSentMs = 0L
                         handler.post(sendNext)
@@ -136,14 +114,6 @@ class TranslationOpusSender(
             bleWriteBusy = false
             ackPackets.clear()
             retryPackets.clear()
-            sentAtMs.clear()
-            prevSendAtMs = 0L
-            maxGapMs = 0L
-            gapSumMs = 0L
-            gapSamples = 0L
-            retryAttempts = 0L
-            ackFailures = 0L
-            maxAckLatencyMs = -1L
             lastSendAtMs = SystemClock.elapsedRealtime()
             paceStartMs = SystemClock.elapsedRealtime()
             audioSentMs = 0L
@@ -154,16 +124,11 @@ class TranslationOpusSender(
             onState(
                 "翻译模式：$trackLabel，每轮约 ${effectiveDurationMs / 1000.0f} 秒 / ${sourceCompleteFrames} 帧"
             )
-            TranslationTrace.log(
-                "SENDER start: track=$trackLabel file=${frameFile?.absolutePath ?: "res/raw"} " +
-                    "mtu=${ble.maxWritePayload()} frames=$sourceCompleteFrames maxInFlight=$MAX_IN_FLIGHT_PACKETS"
-            )
             handler.post(sendNext)
             handler.postDelayed(stallWatchdog, STALL_POLL_MS)
             true
         } catch (e: Exception) {
             onState("翻译模式启动失败：${e.message ?: e.javaClass.simpleName}")
-            TranslationTrace.log("SENDER start failed: ${e.message ?: e.javaClass.simpleName}")
             stop()
             false
         }
@@ -180,7 +145,6 @@ class TranslationOpusSender(
         }
         pendingTrack = track
         trackLabel = track.label
-        TranslationTrace.log("SENDER setTrack: $trackLabel frames=${track.frameCount} file=${track.binFile?.absolutePath ?: "res/raw"}")
         return true
     }
 
@@ -193,14 +157,6 @@ class TranslationOpusSender(
 
     fun stop() {
         running = false
-        if (packets > 0L) {
-            val avgGap = if (gapSamples > 0L) gapSumMs / gapSamples else 0L
-            TranslationTrace.log(
-                "SENDER stop: packets=$packets frames=$frames loops=$loops maxGap=${maxGapMs}ms " +
-                    "avgGap=${avgGap}ms ackFailures=$ackFailures retries=$retryAttempts " +
-                    "maxAckLatency=${maxAckLatencyMs}ms inFlightAtStop=${ackPackets.size}"
-            )
-        }
         pendingFrame = null
         bleWriteBusy = false
         packets = 0L
@@ -219,7 +175,6 @@ class TranslationOpusSender(
         readyBytes = 0
         ackPackets.clear()
         retryPackets.clear()
-        sentAtMs.clear()
         handler.removeCallbacksAndMessages(null)
         try { frameInput?.close() } catch (_: Exception) { }
         frameInput = null
@@ -230,17 +185,9 @@ class TranslationOpusSender(
     /** Called from the 0x5452 response path for CMD=0x02, KEY=0x09. */
     fun onDeviceAck(success: Boolean, code: Int = -1) {
         handler.post {
-            if (!running || ackPackets.isEmpty()) {
-                TranslationTrace.log("ACK code=$code ok=$success IGNORED running=$running inFlight=${ackPackets.size}")
-                return@post
-            }
+            if (!running || ackPackets.isEmpty()) return@post
             val packet = ackPackets.removeFirst()
-            val sentAt = sentAtMs.remove(packet)
-            val latency = if (sentAt != null) SystemClock.elapsedRealtime() - sentAt else -1L
-            if (latency > maxAckLatencyMs) maxAckLatencyMs = latency
-            TranslationTrace.log("ACK code=$code ok=$success latency=${latency}ms inFlight=${ackPackets.size} retryQueued=${retryPackets.size}")
             if (!success) {
-                ackFailures++
                 retryPackets.addFirst(packet)
                 onState("翻译模式：Opus ACK 失败，${RETRY_DELAY_ACK_FAILED_MS / 1000} s 后重发当前数据")
                 scheduleRetry(RETRY_DELAY_ACK_FAILED_MS)
@@ -307,19 +254,7 @@ class TranslationOpusSender(
                 now = SystemClock.elapsedRealtime()
                 lastPacketFrames = packetFrames
                 packetEndsLoop = loopBoundaryPending
-                val gapMs = if (prevSendAtMs == 0L) 0L else now - prevSendAtMs
-                if (prevSendAtMs != 0L) {
-                    gapSamples++
-                    gapSumMs += gapMs
-                    if (gapMs > maxGapMs) maxGapMs = gapMs
-                }
-                prevSendAtMs = now
                 lastSendAtMs = now
-                TranslationTrace.log(
-                    "PKT #$packets frames=$packetFrames bytes=$packetBytes inFlight=${ackPackets.size} " +
-                        "gap=${gapMs}ms audio=${audioMs}ms loop=$loops lead=${audioSentMs - (now - paceStartMs)}ms " +
-                        "opus=${minFrameBytes}~${maxFrameBytes}B"
-                )
                 sendPacket(packet, isRetry = false)
                 if (packets == 1L || packets % 10L == 0L) {
                     onState("翻译模式：第 ${packets} 包，${packetBytes} B，含 ${packetFrames} 帧，Opus 长度 ${minFrameBytes}~${maxFrameBytes} B；累计 ${frames} 帧；第 ${loops} 轮")
@@ -384,19 +319,13 @@ class TranslationOpusSender(
     private fun sendPacket(packet: ByteArray, isRetry: Boolean) {
         if (!running || bleWriteBusy) return
         bleWriteBusy = true
-        val writeStartedAt = SystemClock.elapsedRealtime()
-        sentAtMs[packet] = writeStartedAt
         // Audio frames go out without an ATT response; the 0x5452 ACK is the
         // flow control. WRITE_TYPE_DEFAULT stalls ~1 s on this peripheral.
         ble.send(packet, noResponse = true) { ok ->
             handler.post {
                 bleWriteBusy = false
                 if (!running) return@post
-                TranslationTrace.log(
-                    "WRITE ok=$ok took=${SystemClock.elapsedRealtime() - writeStartedAt}ms size=${packet.size} retry=$isRetry"
-                )
                 if (!ok) {
-                    sentAtMs.remove(packet)
                     if (isRetry && ackPackets.firstOrNull() === packet) ackPackets.removeFirst()
                     else ackPackets.remove(packet)
                     retryPackets.addFirst(packet)
@@ -417,7 +346,6 @@ class TranslationOpusSender(
         const val MAX_IN_FLIGHT_PACKETS = 32
         const val RETRY_DELAY_MS = 500L
         const val STALL_POLL_MS = 500L
-        const val STALL_WARN_MS = 800L
         const val STALL_RECOVER_MS = 2_000L
         // Audio handed to the device may lead the wall clock by this much at
         // most (~5 packets of 80 ms) so jitter never starves the FIFO.

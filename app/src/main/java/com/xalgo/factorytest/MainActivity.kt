@@ -1206,9 +1206,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式")
         if (translationReturnLive) stopTranslationMode("切换到翻译模式播放音频")
-        val traceFile = TranslationTrace.start(this)
-        append("翻译日志：${traceFile?.absolutePath ?: "创建失败，仅输出 logcat"}")
-        TranslationTrace.log("MODE start translation playback, chunk=${ble.maxWritePayload()}")
         closeOpusRecorder()
         opusRecorder = try { OpusFrameRecorder(this, "translation") } catch (e: Exception) {
             append("翻译模式 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
@@ -1399,10 +1396,6 @@ class MainActivity : Activity(), BleTransport.Listener {
         handler.removeCallbacks(translationReturnNoDataTimeout)
         translationSender?.stop()
         translationSender = null
-        val traceFile = TranslationTrace.currentFile()
-        TranslationTrace.log("MODE stop translation playback")
-        TranslationTrace.stop()
-        if (traceFile != null) append("翻译日志已保存：${traceFile.absolutePath}")
         if (wasTranslationReturnLive) {
             meetingOpusParser.reset()
             meetingPlayer?.stopAndPlay()
