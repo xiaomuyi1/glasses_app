@@ -32,6 +32,8 @@ class MainActivity : Activity(), BleTransport.Listener {
     private companion object {
         // Soft translucent red glass used for all failed test tiles.
         const val FAIL_TILE_COLOR: Int = 0xD9E8B8C1.toInt()
+        // Picker request code for “翻译模式 → 选择 WAV 替换播放”.
+        const val REQ_TRANSLATION_WAV: Int = 0x7A31
     }
     private lateinit var ble: BleTransport
     private lateinit var status: TextView
@@ -114,6 +116,10 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var translationMode = false
     private var translationReturnLive = false
     private var translationStarting = false
+    // Default is the bundled music_1.wav frame bundle; the operator can swap
+    // in any WAV without rebuilding the APK.
+    private var translationTrack: TranslationTrack = TranslationAudio.builtin()
+    private var translationWavConverting = false
     private val translationStartRunnable = Runnable {
         if (!translationMode || !connected) return@Runnable
         translationStarting = false
@@ -206,6 +212,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         micFreqToleranceHz = preferences.getString("mic_freq_tolerance_hz_v2", "50")?.toDoubleOrNull()
             ?.coerceIn(10.0, 1000.0) ?: 50.0
         deviceNameFilter = preferences.getString("device_name", "").orEmpty()
+        restoreTranslationTrack(preferences)
         buildUi()
         ble = BleTransport(this, this)
         ble.setRssiRange(rssiMin, rssiMax)
@@ -1089,9 +1096,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         runOnUiThread {
             if (handleOpsFrame(p)) return@runOnUiThread
             if (translationMode && !translationReturnLive && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_AUDIO_STREAM_PLAY) {
-                val ok = p.payload.firstOrNull()?.toInt()?.and(255) == 0
-                translationSender?.onDeviceAck(ok)
-                if (!ok) result.text = "翻译模式：设备拒绝 Opus 数据"
+                val code = p.payload.firstOrNull()?.toInt()?.and(255) ?: -1
+                val ok = code == 0
+                translationSender?.onDeviceAck(ok, code)
+                if (!ok) result.text = "翻译模式：设备拒绝 Opus 数据（1 s 后重发）"
                 return@runOnUiThread
             }
             if (translationStarting && p.cmd == FactoryProtocol.CMD_SET && p.key == FactoryProtocol.KEY_SYS_WORK) {
@@ -1198,6 +1206,9 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式")
         if (translationReturnLive) stopTranslationMode("切换到翻译模式播放音频")
+        val traceFile = TranslationTrace.start(this)
+        append("翻译日志：${traceFile?.absolutePath ?: "创建失败，仅输出 logcat"}")
+        TranslationTrace.log("MODE start translation playback, chunk=${ble.maxWritePayload()}")
         closeOpusRecorder()
         opusRecorder = try { OpusFrameRecorder(this, "translation") } catch (e: Exception) {
             append("翻译模式 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
@@ -1210,10 +1221,12 @@ class MainActivity : Activity(), BleTransport.Listener {
                 if (translationMode) result.text = message
             }
         }, { frame -> opusRecorder?.appendFrame(frame) })
+        translationSender?.setTrack(translationTrack)
         translationMode = true
         translationStarting = true
         setTile("翻译模式", 0xFFFFE082.toInt())
-        result.text = "翻译模式：已开启，1 秒后发送 Opus…"
+        result.text = "翻译模式：已开启，1 秒后发送 ${translationTrack.label}…"
+        append("翻译音频：${translationTrack.label}，${translationTrack.frameCount} 帧，约 ${"%.1f".format(Locale.US, translationTrack.durationSeconds)} 秒")
         append("TX 翻译模式业务设置：CMD=02 KEY=08 Mode=02 Status=01")
         if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 1))) {
             translationStarting = false
@@ -1229,11 +1242,117 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (!connected) { error("请先连接设备"); return }
         AlertDialog.Builder(this)
             .setTitle("翻译模式")
-            .setItems(arrayOf("播放音频", "回传录音")) { _, which ->
-                if (which == 0) startTranslationMode() else startTranslationReturnMode()
+            .setItems(
+                arrayOf(
+                    "播放音频（当前：${translationTrack.label}）",
+                    "选择 WAV 替换播放…",
+                    "回传录音"
+                )
+            ) { _, which ->
+                when (which) {
+                    0 -> startTranslationMode()
+                    1 -> pickTranslationWav()
+                    else -> startTranslationReturnMode()
+                }
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+    private fun pickTranslationWav() {
+        if (translationWavConverting) {
+            append("上一首 WAV 还在转换，请稍候")
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+        }
+        try {
+            startActivityForResult(intent, REQ_TRANSLATION_WAV)
+        } catch (e: Exception) {
+            append("打开文件选择器失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_TRANSLATION_WAV || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        importTranslationWav(uri)
+    }
+    /**
+     * Decodes the picked WAV, resamples to 16 kHz mono and re-encodes it into
+     * the [length][Opus] bundle the glasses stream expects. Runs on a worker
+     * thread; the UI only shows progress.
+     */
+    private fun importTranslationWav(uri: android.net.Uri) {
+        if (translationWavConverting) return
+        val name = displayNameOf(uri)
+        translationWavConverting = true
+        result.text = "翻译模式：正在转换 $name …"
+        append("选择 WAV：$name，开始转为 16 kHz 单声道 Opus 20 ms 帧…")
+        val appCtx = applicationContext
+        val keepFile = translationTrack.binFile
+        var lastReported = -10
+        Thread {
+            try {
+                val track = contentResolver.openInputStream(uri)?.use { input ->
+                    TranslationAudio.convert(appCtx, input, name, onProgress = { pct ->
+                        if (pct >= lastReported + 10) {
+                            lastReported = pct
+                            runOnUiThread {
+                                result.text = "翻译模式：正在转换 $name … $pct%"
+                                append("WAV 转换进度 $pct%（$name）")
+                            }
+                        }
+                    }, keep = keepFile)
+                } ?: throw IllegalStateException("无法读取所选文件")
+                track.binFile ?: throw IllegalStateException("缓存文件未生成")
+                runOnUiThread {
+                    translationWavConverting = false
+                    translationTrack = track
+                    translationSender?.setTrack(track)
+                    saveTranslationTrack(track)
+                    val seconds = String.format(Locale.US, "%.1f", track.durationSeconds)
+                    result.text = "翻译模式：已选 $name（约 $seconds 秒）"
+                    append("WAV 转换完成：${track.label}，${track.frameCount} 帧，约 $seconds 秒；缓存 ${track.binFile?.absolutePath}")
+                    Toast.makeText(this, "已切换音频：${track.label}", Toast.LENGTH_SHORT).show()
+                    showTranslationModeDialog()
+                }
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                runOnUiThread {
+                    translationWavConverting = false
+                    result.text = "翻译模式：WAV 转换失败"
+                    append("WAV 转换失败：$reason")
+                    Toast.makeText(this, "WAV 转换失败：$reason", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.also { it.isDaemon = true }.start()
+    }
+    private fun displayNameOf(uri: android.net.Uri): String {
+        return try {
+            val projection = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+            contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+            } ?: uri.lastPathSegment ?: "audio.wav"
+        } catch (e: Exception) {
+            uri.lastPathSegment ?: "audio.wav"
+        }
+    }
+    private fun saveTranslationTrack(track: TranslationTrack) {
+        getSharedPreferences("scan_filter", MODE_PRIVATE).edit()
+            .putString("translation_wav_label", track.label)
+            .putString("translation_wav_bin", track.binFile?.absolutePath)
+            .putLong("translation_wav_frames", track.frameCount)
+            .apply()
+    }
+    private fun restoreTranslationTrack(preferences: android.content.SharedPreferences) {
+        val label = preferences.getString("translation_wav_label", null) ?: return
+        val path = preferences.getString("translation_wav_bin", null) ?: return
+        val frames = preferences.getLong("translation_wav_frames", 0L)
+        val file = File(path)
+        if (frames <= 0L || !file.isFile) return
+        translationTrack = TranslationTrack(label, file, frames, frames * TranslationAudio.FRAME_MS)
     }
     private fun startTranslationReturnMode() {
         if (!connected) { error("请先连接设备"); return }
@@ -1280,6 +1399,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         handler.removeCallbacks(translationReturnNoDataTimeout)
         translationSender?.stop()
         translationSender = null
+        val traceFile = TranslationTrace.currentFile()
+        TranslationTrace.log("MODE stop translation playback")
+        TranslationTrace.stop()
+        if (traceFile != null) append("翻译日志已保存：${traceFile.absolutePath}")
         if (wasTranslationReturnLive) {
             meetingOpusParser.reset()
             meetingPlayer?.stopAndPlay()
@@ -1512,7 +1635,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         catch (e: Exception) { finishMeeting(false, "会议纪要文件打开失败：${e.message}"); return }
         result.text = "会议纪要准备播放：${file.name}"
         append("会议纪要：启动眼镜端 Opus 播放 ${file.absolutePath}")
-        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 1), { ok ->
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_PLAY_MEETING, 1), onSent = { ok ->
                 if (ok) sendNextMeetingFrame() else finishMeeting(false, "会议模式启动写入失败")
             })) {
             finishMeeting(false, "会议模式启动写入失败")
@@ -1534,7 +1657,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             header.copyInto(payload, 0); opus.copyInto(payload, 2)
             meetingPlaying = true; meetingFrames++
             meetingAwaitingAck = true
-            if (!ble.send(FactoryProtocol.audioStream(payload), { ok ->
+            if (!ble.send(FactoryProtocol.audioStream(payload), onSent = { ok ->
                     if (!ok) finishMeeting(false, "Opus 播放写入失败")
                 })) { meetingAwaitingAck = false; finishMeeting(false, "Opus 播放写入失败"); return }
             result.text = "会议纪要播放中：第 $meetingFrames 帧"

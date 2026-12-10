@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.util.UUID
 
 class BleTransport(private val context: Context, private val listener: Listener) {
@@ -33,11 +34,25 @@ class BleTransport(private val context: Context, private val listener: Listener)
     private var servicesConfigured = false
     private val parser = FrameParser({ listener.frame(it) }, { listener.error("CRC校验失败") })
     private val stop = Runnable { stopScan() }
-    private data class PendingWrite(val bytes: ByteArray, val callback: ((Boolean) -> Unit)?, var offset: Int = 0)
+    private data class PendingWrite(
+        val bytes: ByteArray,
+        val callback: ((Boolean) -> Unit)?,
+        val noResponse: Boolean = false,
+        var offset: Int = 0
+    )
     private val writes = ArrayDeque<PendingWrite>()
     private var writing: PendingWrite? = null
+    /** True when 0x5451 advertises Write Without Response. */
+    var writeNoResponseSupported = false
+        private set
+    private var chunkStartedAt = 0L
+    private var chunkCount = 0
+    private var chunkMaxGapMs = 0L
+    private var lastChunkAt = 0L
+    private var lastPacketDoneAt = 0L
     private val writeTimeout = Runnable {
         if (writing != null) {
+            TranslationTrace.log("BLE write timeout 3000ms, disconnecting (bytes=${writing?.bytes?.size})")
             close()
             listener.status("BLE 写入超时，已断开", false)
         }
@@ -107,6 +122,7 @@ class BleTransport(private val context: Context, private val listener: Listener)
     @SuppressLint("MissingPermission") private fun close() {
         ready = false
         writeChunkSize = 20
+        writeNoResponseSupported = false
         mtuNegotiating = false
         servicesConfigured = false
         gatt?.close(); gatt=null; write=null; fileNotify=null; audioNotify=null; pendingNotifications=0; parser.reset()
@@ -115,15 +131,16 @@ class BleTransport(private val context: Context, private val listener: Listener)
         writing = null; writes.clear()
         pending.forEach { it.callback?.invoke(false) }
     }
-    fun send(bytes: ByteArray, onSent: ((Boolean) -> Unit)? = null): Boolean {
+    fun send(bytes: ByteArray, noResponse: Boolean = false, onSent: ((Boolean) -> Unit)? = null): Boolean {
         if (!ready || gatt == null || write == null) { onSent?.invoke(false); return false }
-        writes.addLast(PendingWrite(bytes.copyOf(), onSent))
+        writes.addLast(PendingWrite(bytes.copyOf(), onSent, noResponse))
         pumpWrites()
         return true
     }
 
     /** Maximum value bytes that fit in one ATT characteristic write. */
     fun maxWritePayload(): Int = writeChunkSize
+
     @SuppressLint("MissingPermission") private fun pumpWrites() {
         if (writing != null || writes.isEmpty()) return
         val next = writes.removeFirst()
@@ -132,17 +149,46 @@ class BleTransport(private val context: Context, private val listener: Listener)
         val c = write
         val chunkEnd = minOf(next.offset + writeChunkSize, next.bytes.size)
         val chunk = next.bytes.copyOfRange(next.offset, chunkEnd)
+        val now = SystemClock.elapsedRealtime()
+        if (next.offset == 0) {
+            chunkStartedAt = now
+            chunkCount = 0
+            chunkMaxGapMs = 0L
+        }
+        if (lastChunkAt != 0L) {
+            val gap = now - lastChunkAt
+            if (gap > chunkMaxGapMs) chunkMaxGapMs = gap
+        }
+        lastChunkAt = now
+        chunkCount++
+        // Audio streaming uses write-without-response: the 0x5452 ACK carries
+        // the real flow control, and WRITE_TYPE_DEFAULT occasionally waits
+        // ~1 s for an ATT response, which starves the device FIFO.
+        val useNoResponse = next.noResponse && writeNoResponseSupported
+        val writeType = if (useNoResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
         val accepted = try {
             if (g == null || c == null) false
             else {
-                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                c.writeType = writeType
+                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, writeType) == BluetoothStatusCodes.SUCCESS
                 else { c.value = chunk; g.writeCharacteristic(c) }
             }
         } catch (_: Exception) { false }
         if (accepted) handler.postDelayed(writeTimeout, 3000)
+        else if (useNoResponse) {
+            // The controller queue is full; retry the same chunk shortly.
+            writing = null
+            writes.addFirst(next)
+            handler.postDelayed(pumpRetry, 8)
+        }
         else completeWrite(false)
     }
+
+    private val pumpRetry = Runnable { pumpWrites() }
     private fun completeWrite(success: Boolean) {
         val sent = writing ?: return
         handler.removeCallbacks(writeTimeout)
@@ -154,6 +200,13 @@ class BleTransport(private val context: Context, private val listener: Listener)
             return
         }
         writing = null
+        val now = SystemClock.elapsedRealtime()
+        val sincePrev = if (lastPacketDoneAt == 0L) 0L else now - lastPacketDoneAt
+        TranslationTrace.log(
+            "BLE pkt ok=$success bytes=${sent.bytes.size} chunks=$chunkCount " +
+                "took=${now - chunkStartedAt}ms maxChunkGap=${chunkMaxGapMs}ms sincePrev=${sincePrev}ms chunkSize=$writeChunkSize"
+        )
+        lastPacketDoneAt = now
         if (!success && sent.callback == null) listener.error("BLE 写入失败")
         sent.callback?.invoke(success)
         pumpWrites()
@@ -167,6 +220,9 @@ class BleTransport(private val context: Context, private val listener: Listener)
         fileNotify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.FILE_UUID))
         audioNotify = service?.getCharacteristic(UUID.fromString(FactoryProtocol.DATA_UUID))
         if (write == null || notify == null || fileNotify == null) { connectionFailed("未找到 5450 服务或 5451/5452/5454 特征"); return }
+        val props = write?.properties ?: 0
+        writeNoResponseSupported = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        TranslationTrace.log("WRITE char props=0x${props.toString(16)} noResponseSupported=$writeNoResponseSupported")
         val descriptor = notify.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
         val fileDescriptor = fileNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
         val audioDescriptor = audioNotify?.getDescriptor(UUID.fromString(FactoryProtocol.CCCD_UUID))
@@ -206,9 +262,11 @@ class BleTransport(private val context: Context, private val listener: Listener)
             handler.post {
                 if (g !== gatt) return@post
                 if (new == BluetoothProfile.STATE_CONNECTED) {
+                    TranslationTrace.log("BLE connected $g")
                     listener.status("已连接，正在发现服务…", false)
                     if (!g.discoverServices()) connectionFailed("服务发现启动失败")
                 } else if (new == BluetoothProfile.STATE_DISCONNECTED) {
+                    TranslationTrace.log("BLE disconnected status=$s")
                     close()
                     listener.status("设备已断开", false)
                 }
@@ -229,6 +287,7 @@ class BleTransport(private val context: Context, private val listener: Listener)
                 if (g !== gatt || !mtuNegotiating) return@post
                 mtuNegotiating = false
                 if (status == BluetoothGatt.GATT_SUCCESS) writeChunkSize = (mtu - 3).coerceAtLeast(20)
+                TranslationTrace.log("MTU=$mtu status=$status chunk=$writeChunkSize")
                 setup(g)
             }
         }
