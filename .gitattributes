@@ -2,3 +2,7 @@
 app/src/main/assets/vosk-cn/**/*.conf text eol=lf
 app/src/main/assets/vosk-cn/**/*.int text eol=lf
 app/src/main/assets/vosk-cn/**/*.stats text eol=lf
+
+# Keep English TTS model resources byte-stable; EnglishTts verifies exact sizes.
+app/src/main/assets/en-tts/tokens.txt text eol=lf
+app/src/main/assets/en-tts/espeak-ng-data/phondata-manifest text eol=lf
