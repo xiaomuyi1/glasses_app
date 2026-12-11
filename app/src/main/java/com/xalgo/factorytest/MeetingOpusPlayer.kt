@@ -13,7 +13,9 @@ import java.util.concurrent.TimeUnit
 /** Native libopus decoder for the glasses' 16 kHz mono, 320-sample frames. */
 class MeetingOpusPlayer(
     private val onError: (String) -> Unit = {},
-    private val onStats: (String) -> Unit = {}
+    private val onStats: (String) -> Unit = {},
+    private val onPcm: (ByteArray) -> Unit = {},
+    private val playLocal: Boolean = true
 ) {
     private val thread = HandlerThread("meeting-opus-player")
     private val handler: Handler
@@ -49,25 +51,31 @@ class MeetingOpusPlayer(
             outputBytes = 0L
             pcmQueue.clear()
             prebuffering = true
-            try {
-                val min = AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                    .setAudioFormat(AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(maxOf(min * 8, 32000))
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-                track?.setVolume(1.0f)
-                track?.play()
-            } catch (e: Exception) {
-                try { opus.decoderRelease() } catch (_: Exception) { }
-                onError("PCM 播放初始化失败：${e.message ?: e.javaClass.simpleName}")
-                return@post
+            if (playLocal) {
+                try {
+                    val min = AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    track = AudioTrack.Builder()
+                        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .setAudioFormat(AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                        .setBufferSizeInBytes(maxOf(min * 8, 32000))
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    track?.setVolume(1.0f)
+                    track?.play()
+                } catch (e: Exception) {
+                    try { opus.decoderRelease() } catch (_: Exception) { }
+                    onError("PCM 播放初始化失败：${e.message ?: e.javaClass.simpleName}")
+                    return@post
+                }
             }
             started = true
-            playbackHandler.removeCallbacks(playbackLoop)
-            playbackHandler.post(playbackLoop)
-            onStats("libopus 已启动：16 kHz 单声道，实时播放")
+            if (playLocal) {
+                playbackHandler.removeCallbacks(playbackLoop)
+                playbackHandler.post(playbackLoop)
+                onStats("libopus 已启动：16 kHz 单声道，实时播放")
+            } else {
+                onStats("libopus 已启动：16 kHz 单声道，送给中文识别")
+            }
         }
     }
 
@@ -83,7 +91,8 @@ class MeetingOpusPlayer(
                 }
                 // Decode quickly and let the dedicated playback thread consume a
                 // few frames of PCM. This absorbs normal BLE delivery jitter.
-                if (!pcmQueue.offer(decoded)) {
+                onPcm(decoded.copyOf())
+                if (playLocal && !pcmQueue.offer(decoded)) {
                     pcmQueue.poll()
                     pcmQueue.offer(decoded)
                 }

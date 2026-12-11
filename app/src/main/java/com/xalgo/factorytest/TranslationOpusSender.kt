@@ -50,6 +50,8 @@ class TranslationOpusSender(
     private var readyBytes = 0
     private var readyMinBytes = 0
     private var readyMaxBytes = 0
+    private var repeat = true
+    private var onPlaybackDone: (() -> Unit)? = null
 
     init {
         retryPending = Runnable {
@@ -91,8 +93,10 @@ class TranslationOpusSender(
         }
     }
 
-    fun start(): Boolean {
+    fun start(repeat: Boolean = true, onDone: (() -> Unit)? = null): Boolean {
         if (running) return true
+        this.repeat = repeat
+        onPlaybackDone = onDone
         return try {
             val track = pendingTrack ?: TranslationAudio.builtin()
             val usable = track.binFile?.takeIf { it.isFile } 
@@ -157,6 +161,7 @@ class TranslationOpusSender(
 
     fun stop() {
         running = false
+        onPlaybackDone = null
         pendingFrame = null
         bleWriteBusy = false
         packets = 0L
@@ -224,6 +229,7 @@ class TranslationOpusSender(
             if (bleWriteBusy || retryPackets.isNotEmpty() || ackPackets.size >= MAX_IN_FLIGHT_PACKETS) return
             try {
                 if (readyPacket == null) buildNextPacket()
+                if (!running || readyPacket == null) return
                 // Real-time pacing: with no ATT response there is nothing else
                 // to throttle the stream, so never run more than PACE_LEAD_MS
                 // of audio ahead of the wall clock. A larger lead overflowed the
@@ -272,6 +278,10 @@ class TranslationOpusSender(
      */
     private fun buildNextPacket() {
         if (loopBoundaryPending) {
+            if (!repeat) {
+                finishOneShot()
+                return
+            }
             frameInput?.close()
             frameInput = openFrames()
             loops++
@@ -286,6 +296,10 @@ class TranslationOpusSender(
         var maxFrameBytes = 0
         while (batch.size() < maxPayload) {
             val frame = pendingFrame ?: encodeNextFrame()
+            if (frame == null) {
+                loopBoundaryPending = true
+                break
+            }
             if (batchFrames > 0L && batch.size() + frame.size > maxPayload) {
                 pendingFrame = frame
                 break
@@ -306,7 +320,13 @@ class TranslationOpusSender(
             if (batchFrames * FRAME_DURATION_MS >= MAX_PACKET_AUDIO_MS) break
             if (batch.size() >= maxPayload) break
         }
-        if (batchFrames == 0L) throw IllegalStateException("Opus 帧编码失败")
+        if (batchFrames == 0L) {
+            if (!repeat && loopBoundaryPending) {
+                finishOneShot()
+                return
+            }
+            throw IllegalStateException("Opus 帧编码失败")
+        }
         val payload = batch.toByteArray()
         readyPacket = FactoryProtocol.audioStream(payload)
         readyFrames = batchFrames
@@ -367,11 +387,26 @@ class TranslationOpusSender(
         const val MAX_OPUS_FRAME_SIZE = 1500
     }
 
+    private fun finishOneShot() {
+        if (bleWriteBusy || retryPackets.isNotEmpty()) {
+            handler.postDelayed(sendNext, 40L)
+            return
+        }
+        running = false
+        try { frameInput?.close() } catch (_: Exception) { }
+        frameInput = null
+        val done = onPlaybackDone
+        onPlaybackDone = null
+        onState("翻译模式：$trackLabel 已下发")
+        done?.invoke()
+    }
+
     /** Read one complete prebuilt [length][Opus] item; never split it here. */
-    private fun encodeNextFrame(): ByteArray {
+    private fun encodeNextFrame(): ByteArray? {
         val source = frameInput ?: throw IllegalStateException("Opus 帧资源未打开")
         val lo = source.read()
         if (lo < 0) {
+            if (!repeat) return null
             source.close()
             frameInput = openFrames()
             loops++

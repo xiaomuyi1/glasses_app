@@ -115,11 +115,24 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var translationSender: TranslationOpusSender? = null
     private var translationMode = false
     private var translationReturnLive = false
+    private var translationLiveTranslate = false
+    private var chineseAsr: ChineseAsr? = null
+    private val liveUtterances = ArrayDeque<String>()
+    private var liveTranslateBusy = false
+    private val livePcmLock = Any()
+    private var livePcmBuffer = ByteArray(0)
+    private var liveLastText = ""
+    private var liveLastTextAt = 0L
+    private val liveResumeListening = Runnable { resumeLiveListening() }
     private var translationStarting = false
     // Default is the bundled music_1.wav frame bundle; the operator can swap
     // in any WAV without rebuilding the APK.
     private var translationTrack: TranslationTrack = TranslationAudio.builtin()
     private var translationWavConverting = false
+    private var translationPreparing = false
+    private var translationPrepId = 0
+    private var translationEncodeId = 0
+    private var englishTts: EnglishTts? = null
     private val translationStartRunnable = Runnable {
         if (!translationMode || !connected) return@Runnable
         translationStarting = false
@@ -135,12 +148,21 @@ class MainActivity : Activity(), BleTransport.Listener {
         opusRecorder?.appendFrame(packet)
         meetingPlayer?.push(packet)
         if (meetingOpusFrames == 1L || meetingOpusFrames % 20L == 0L) {
-            val label = if (translationReturnLive) "翻译模式回传" else "会议纪要"
-            result.text = "${label}播放中：已收 ${meetingOpusFrames} 帧 / ${meetingBleBytes} B"
-            append("$label 5453 Opus 帧 ${meetingOpusFrames}，长度 ${packet.size} B，累计 ${meetingBlePackets} 包 / ${meetingBleBytes} B")
+            val label = when {
+                translationLiveTranslate -> "实时中译英"
+                translationReturnLive -> "翻译模式回传"
+                else -> "会议纪要"
+            }
+            if (!translationLiveTranslate) {
+                result.text = "${label}播放中：已收 ${meetingOpusFrames} 帧 / ${meetingBleBytes} B"
+            }
+            if (!translationLiveTranslate || meetingOpusFrames == 1L || meetingOpusFrames % 200L == 0L) {
+                append("$label 5453 Opus 帧 ${meetingOpusFrames}，长度 ${packet.size} B，累计 ${meetingBlePackets} 包 / ${meetingBleBytes} B")
+            }
         }
     }, { headerLen ->
-        if (meetingOpusFrames == 0L || meetingOpusFrames % 100L == 0L) append("5453 识别到 ${headerLen} 字节 Opus 头")
+        val logHeader = if (translationLiveTranslate) meetingOpusFrames == 0L else meetingOpusFrames == 0L || meetingOpusFrames % 100L == 0L
+        if (logHeader) append("5453 识别到 ${headerLen} 字节 Opus 头")
     })
     private val meetingNoDataTimeout = Runnable {
         if (meetingLive && meetingBlePackets == 0L) {
@@ -149,9 +171,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
     }
     private val translationReturnNoDataTimeout = Runnable {
-        if (translationReturnLive && meetingBlePackets == 0L) {
-            append("翻译模式回传：启动后 3 秒仍未收到 5453 数据流，请检查眼镜固件是否支持录音回传")
-            result.text = "翻译模式回传：未收到录音数据"
+        if ((translationReturnLive || translationLiveTranslate) && meetingBlePackets == 0L) {
+            val label = if (translationLiveTranslate) "实时中译英" else "翻译模式回传"
+            append("$label：启动后 3 秒仍未收到 5453 数据流，请检查眼镜固件是否在翻译模式下回传录音")
+            result.text = "$label：未收到录音数据"
         }
     }
     private var meetingAwaitingAck = false
@@ -483,7 +506,11 @@ class MainActivity : Activity(), BleTransport.Listener {
             return
         }
         if (name == "翻译模式") {
-            if (translationMode || translationReturnLive) stopTranslationMode("用户停止翻译模式") else showTranslationModeDialog()
+            when {
+                translationMode || translationReturnLive || translationLiveTranslate -> stopTranslationMode("用户停止翻译模式")
+                translationPreparing || translationWavConverting -> cancelTranslationPrep("已取消音频准备")
+                else -> showTranslationModeDialog()
+            }
             return
         }
         if (name == "产测") { if (factoryMode) exitFactoryMode() else enterFactoryMode(); return }
@@ -1085,10 +1112,12 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (meetingBlePackets == 1L) append("收到 5453 数据：${data.size} B")
             meetingOpusParser.feed(data)
         }
-        if (translationReturnLive) {
+        if (translationReturnLive || translationLiveTranslate) {
             meetingBlePackets++
             meetingBleBytes += data.size
-            if (meetingBlePackets == 1L) append("翻译模式回传收到 5453 数据：${data.size} B")
+            if (meetingBlePackets == 1L) {
+                append(if (translationLiveTranslate) "实时中译英收到 5453 数据：${data.size} B" else "翻译模式回传收到 5453 数据：${data.size} B")
+            }
             meetingOpusParser.feed(data)
         }
     }
@@ -1205,7 +1234,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun startTranslationMode() {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式")
-        if (translationReturnLive) stopTranslationMode("切换到翻译模式播放音频")
+        if (translationReturnLive || translationLiveTranslate) stopTranslationMode("切换到翻译模式播放音频")
         closeOpusRecorder()
         opusRecorder = try { OpusFrameRecorder(this, "translation") } catch (e: Exception) {
             append("翻译模式 Opus 文件创建失败：${e.message ?: e.javaClass.simpleName}")
@@ -1237,27 +1266,192 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
     private fun showTranslationModeDialog() {
         if (!connected) { error("请先连接设备"); return }
-        AlertDialog.Builder(this)
+        val prefs = getSharedPreferences("scan_filter", MODE_PRIVATE)
+        var playReceived = prefs.getBoolean("translation_live_play_phone", true)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("翻译模式")
-            .setItems(
-                arrayOf(
-                    "播放音频（当前：${translationTrack.label}）",
-                    "选择 WAV 替换播放…",
-                    "回传录音"
-                )
-            ) { _, which ->
-                when (which) {
-                    0 -> startTranslationMode()
-                    1 -> pickTranslationWav()
-                    else -> startTranslationReturnMode()
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .create()
+        fun addAction(label: String, color: Int, action: () -> Unit) {
+            box.addView(TextView(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(color)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener {
+                    dialog.dismiss()
+                    action()
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        addAction("实时翻译", 0xFF212121.toInt()) { startLiveChineseTranslation(playReceived) }
+        box.addView(Switch(this).apply {
+            text = "手机接收到音频也播放出来"
+            textSize = 15f
+            setTextColor(0xFF212121.toInt())
+            isChecked = playReceived
+            setPadding(dp(12), dp(2), dp(12), dp(8))
+            setOnCheckedChangeListener { _, checked ->
+                playReceived = checked
+                prefs.edit().putBoolean("translation_live_play_phone", checked).apply()
+            }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        addAction("播放音频（当前：${translationTrack.label}）", 0xFF212121.toInt()) { startTranslationMode() }
+        addAction("选择 WAV 替换播放…", 0xFF1565C0.toInt()) { pickTranslationWav() }
+        addAction("回传录音", 0xFF212121.toInt()) { startTranslationReturnMode() }
+        dialog.show()
+    }
+    private fun beginChineseToEnglish(chinese: String, speakOnce: Boolean = false) {
+        if (!connected) {
+            error("请先连接设备")
+            if (speakOnce) finishLiveUtterance()
+            return
+        }
+        if (translationPreparing || translationWavConverting) {
+            append("上一项音频还在准备，请稍候")
+            if (speakOnce) finishLiveUtterance()
+            return
+        }
+        val prepId = ++translationPrepId
+        translationPreparing = true
+        setTile("翻译模式", 0xFFFFE082.toInt())
+        result.text = "翻译模式：正在用本地模型把中文译成英文…"
+        append("中译英：开始离线翻译：$chinese")
+        val appCtx = applicationContext
+        Thread {
+            val spokenEngine: String
+            val spoken: String
+            try {
+                val pair = ChineseToEnglish.translate(appCtx, chinese)
+                spokenEngine = pair.first
+                spoken = pair.second
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                runOnUiThread { failTranslationPrep(prepId, reason) }
+                return@Thread
+            }
+            runOnUiThread {
+                if (prepId != translationPrepId || isDestroyed) return@runOnUiThread
+                append("中译英（$spokenEngine）：$spoken")
+                result.text = if (speakOnce) "实时中译英：正在准备英语语音…" else "翻译模式：正在准备英语语音…"
+                synthesizeEnglish(prepId, spoken, speakOnce)
+            }
+        }.also { it.isDaemon = true }.start()
+    }
+    private fun englishSpeaker(): EnglishTts {
+        return englishTts ?: EnglishTts(applicationContext).also { englishTts = it }
+    }
+    private fun synthesizeEnglish(prepId: Int, english: String, speakOnce: Boolean) {
+        if (prepId != translationPrepId || isDestroyed) return
+        val wav = File(cacheDir, "translation_en.wav")
+        val prefix = if (speakOnce) "实时中译英" else "翻译模式"
+        englishSpeaker().synthesize(
+            text = english,
+            wav = wav,
+            onStatus = { message ->
+                if (prepId == translationPrepId && !isDestroyed) result.text = "$prefix：$message"
+            },
+            onSuccess = {
+                if (prepId != translationPrepId || isDestroyed) return@synthesize
+                encodeTranslatedWav(prepId, english, wav, speakOnce)
+            },
+            onError = { reason -> failTranslationPrep(prepId, reason) }
+        )
+    }
+    private fun releaseEnglishTts() {
+        val speaker = englishTts ?: return
+        englishTts = null
+        speaker.close()
+    }
+    private fun encodeTranslatedWav(prepId: Int, english: String, wav: File, speakOnce: Boolean) {
+        if (prepId != translationPrepId || isDestroyed) return
+        if (!wav.isFile || wav.length() <= 44L) {
+            failTranslationPrep(prepId, "英语语音文件没有生成")
+            return
+        }
+        val compact = english.replace('\r', ' ').replace('\n', ' ').trim()
+        val snippet = if (compact.length <= 40) compact else compact.take(40) + "…"
+        val label = "中译英：$snippet"
+        val encodeId = ++translationEncodeId
+        translationWavConverting = true
+        result.text = "翻译模式：正在编码英语语音…"
+        append("中译英：语音文件 ${wav.length()} B，开始转为 16 kHz 单声道 Opus 20 ms 帧")
+        val appCtx = applicationContext
+        val keepFile = translationTrack.binFile
+        Thread {
+            try {
+                val track = wav.inputStream().use { input ->
+                    TranslationAudio.convert(appCtx, input, label, keep = keepFile)
+                }
+                if (track.binFile == null) throw IllegalStateException("编码文件未生成")
+                runOnUiThread {
+                    if (encodeId == translationEncodeId) translationWavConverting = false
+                    if (prepId != translationPrepId || isDestroyed) return@runOnUiThread
+                    translationPreparing = false
+                    val seconds = String.format(Locale.US, "%.1f", track.durationSeconds)
+                    if (speakOnce) {
+                        append("实时中译英编码完成：${track.label}，${track.frameCount} 帧，约 $seconds 秒")
+                        if (translationLiveTranslate) deliverLiveEnglish(track) else finishLiveUtterance()
+                        return@runOnUiThread
+                    }
+                    translationTrack = track
+                    translationSender?.setTrack(track)
+                    saveTranslationTrack(track)
+                    append("中译英编码完成：${track.label}，${track.frameCount} 帧，约 $seconds 秒。同一段会循环下发，再次点击翻译模式停止")
+                    if (connected) startTranslationMode()
+                    else {
+                        result.text = "翻译模式：英语音频已生成，但设备未连接"
+                        setTile("翻译模式", FAIL_TILE_COLOR)
+                        append("中译英：设备已断开，未下发播放")
+                    }
+                }
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                runOnUiThread {
+                    if (encodeId == translationEncodeId) translationWavConverting = false
+                    failTranslationPrep(prepId, reason)
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }.also { it.isDaemon = true }.start()
+    }
+    private fun failTranslationPrep(prepId: Int, reason: String) {
+        if (prepId != translationPrepId) return
+        translationPrepId++
+        translationPreparing = false
+        if (isDestroyed) return
+        if (translationLiveTranslate) {
+            append("实时中译英这一句失败：$reason")
+            result.text = "实时中译英：这一句失败，继续听"
+            Toast.makeText(this, "这一句翻译失败：$reason", Toast.LENGTH_SHORT).show()
+            finishLiveUtterance()
+            return
+        }
+        result.text = "翻译模式：中译英失败"
+        setTile("翻译模式", FAIL_TILE_COLOR)
+        append("中译英失败：$reason")
+        Toast.makeText(this, "中译英失败：$reason", Toast.LENGTH_LONG).show()
+    }
+    private fun cancelTranslationPrep(message: String) {
+        if (!translationPreparing && !translationWavConverting) return
+        val encoding = translationWavConverting
+        translationPrepId++
+        translationPreparing = false
+        result.text = "翻译模式：$message"
+        setTile("翻译模式", 0xB8FFFFFF.toInt())
+        append(message)
+        if (encoding) append("音频编码仍在收尾，完成前不能开始下一项")
     }
     private fun pickTranslationWav() {
-        if (translationWavConverting) {
-            append("上一首 WAV 还在转换，请稍候")
+        if (translationWavConverting || translationPreparing) {
+            append("上一项音频还在准备，请稍候")
             return
         }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -1282,9 +1476,15 @@ class MainActivity : Activity(), BleTransport.Listener {
      * thread; the UI only shows progress.
      */
     private fun importTranslationWav(uri: android.net.Uri) {
-        if (translationWavConverting) return
+        if (translationWavConverting || translationPreparing) {
+            append("上一项音频还在准备，请稍候")
+            return
+        }
         val name = displayNameOf(uri)
+        val prepId = ++translationPrepId
+        val encodeId = ++translationEncodeId
         translationWavConverting = true
+        setTile("翻译模式", 0xFFFFE082.toInt())
         result.text = "翻译模式：正在转换 $name …"
         append("选择 WAV：$name，开始转为 16 kHz 单声道 Opus 20 ms 帧…")
         val appCtx = applicationContext
@@ -1297,6 +1497,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                         if (pct >= lastReported + 10) {
                             lastReported = pct
                             runOnUiThread {
+                                if (prepId != translationPrepId || isDestroyed) return@runOnUiThread
                                 result.text = "翻译模式：正在转换 $name … $pct%"
                                 append("WAV 转换进度 $pct%（$name）")
                             }
@@ -1305,7 +1506,9 @@ class MainActivity : Activity(), BleTransport.Listener {
                 } ?: throw IllegalStateException("无法读取所选文件")
                 track.binFile ?: throw IllegalStateException("缓存文件未生成")
                 runOnUiThread {
-                    translationWavConverting = false
+                    if (encodeId == translationEncodeId) translationWavConverting = false
+                    if (prepId != translationPrepId || isDestroyed) return@runOnUiThread
+                    setTile("翻译模式", 0xB8FFFFFF.toInt())
                     translationTrack = track
                     translationSender?.setTrack(track)
                     saveTranslationTrack(track)
@@ -1318,7 +1521,9 @@ class MainActivity : Activity(), BleTransport.Listener {
             } catch (e: Exception) {
                 val reason = e.message ?: e.javaClass.simpleName
                 runOnUiThread {
-                    translationWavConverting = false
+                    if (encodeId == translationEncodeId) translationWavConverting = false
+                    if (prepId != translationPrepId || isDestroyed) return@runOnUiThread
+                    setTile("翻译模式", FAIL_TILE_COLOR)
                     result.text = "翻译模式：WAV 转换失败"
                     append("WAV 转换失败：$reason")
                     Toast.makeText(this, "WAV 转换失败：$reason", Toast.LENGTH_LONG).show()
@@ -1351,6 +1556,210 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (frames <= 0L || !file.isFile) return
         translationTrack = TranslationTrack(label, file, frames, frames * TranslationAudio.FRAME_MS)
     }
+    /**
+     * Glasses stream 16 kHz Chinese Opus while translation mode is on.
+     * Recognize a sentence offline, translate it, and send English once.
+     * Incoming audio is ignored during that playback so the speaker is not translated again.
+     */
+    private fun startLiveChineseTranslation(playOnPhone: Boolean) {
+        if (!connected) { error("请先连接设备"); return }
+        if (translationPreparing || translationWavConverting) {
+            append("上一项音频还在准备，请稍候")
+            return
+        }
+        if (meetingLive) stopMeetingLive("切换到实时中译英")
+        if (translationMode || translationReturnLive || translationLiveTranslate) stopTranslationMode("切换到实时中译英")
+        closeOpusRecorder()
+        opusRecorder = try { OpusFrameRecorder(this, "translation-live") } catch (e: Exception) {
+            append("实时中译英录音文件创建失败：${e.message ?: e.javaClass.simpleName}")
+            null
+        }
+        translationSender?.stop()
+        translationSender = TranslationOpusSender(this, ble, { message ->
+            runOnUiThread {
+                append(message)
+                if (translationLiveTranslate && liveTranslateBusy) result.text = message
+            }
+        }, null)
+        meetingOpusParser.reset()
+        meetingBlePackets = 0L
+        meetingBleBytes = 0L
+        meetingOpusFrames = 0L
+        meetingPlayer?.stop()
+        synchronized(livePcmLock) { livePcmBuffer = ByteArray(0) }
+        liveUtterances.clear()
+        liveTranslateBusy = false
+        liveLastText = ""
+        liveLastTextAt = 0L
+        chineseAsr?.close()
+        chineseAsr = ChineseAsr(
+            this,
+            onPartial = { text ->
+                if (!translationLiveTranslate || liveTranslateBusy) return@ChineseAsr
+                result.text = "实时中译英：听到 $text"
+            },
+            onFinal = { text -> onLiveChineseFinal(text) },
+            onStatus = { message ->
+                append(message)
+                if (translationLiveTranslate && !liveTranslateBusy) result.text = message
+                if (message.contains("已就绪")) warmLiveTranslator()
+            },
+            onError = { message ->
+                append(message)
+                if (!translationLiveTranslate) return@ChineseAsr
+                result.text = message
+                if (message.contains("加载失败")) {
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    stopTranslationMode(message)
+                }
+            }
+        ).also { it.start() }
+        meetingPlayer = MeetingOpusPlayer(
+            onError = { message -> runOnUiThread { append(message); if (translationLiveTranslate) result.text = message } },
+            onStats = { message ->
+                runOnUiThread {
+                    if (meetingOpusFrames <= 1L || meetingOpusFrames % 100L == 0L) append("实时中译英：$message")
+                }
+            },
+            onPcm = { pcm -> appendLivePcm(pcm) },
+            playLocal = playOnPhone
+        ).also { it.start() }
+        translationMode = true
+        translationLiveTranslate = true
+        translationReturnLive = false
+        translationStarting = false
+        setTile("翻译模式", 0xFFFFE082.toInt())
+        result.text = "实时中译英：正在准备离线识别…"
+        append("实时中译英：接收眼镜中文录音，离线识别并翻译，再用内置英语语音合成后下发播放。识别、翻译和语音都不上网。")
+        if (playOnPhone) append("实时中译英：手机同时播放收到的音频")
+        append("TX 翻译模式业务设置：CMD=02 KEY=08 Mode=02 Status=01")
+        handler.removeCallbacks(translationReturnNoDataTimeout)
+        handler.postDelayed(translationReturnNoDataTimeout, 3000L)
+        if (!ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 1))) {
+            stopTranslationMode("实时中译英启动指令发送失败")
+        }
+    }
+    private fun warmLiveTranslator() {
+        val appCtx = applicationContext
+        Thread {
+            try {
+                ChineseToEnglish.translate(appCtx, "你好")
+                runOnUiThread { if (translationLiveTranslate) append("离线翻译模型已就绪") }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (translationLiveTranslate) append("离线翻译模型预热失败：${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }.also { it.isDaemon = true }.start()
+        englishSpeaker().prepare(
+            onStatus = { message ->
+                if (translationLiveTranslate && !liveTranslateBusy) append(message)
+            },
+            onReady = {
+                if (translationLiveTranslate) append("内置英语语音已就绪")
+            },
+            onError = { message ->
+                if (translationLiveTranslate) append("内置英语语音预热失败：$message")
+            }
+        )
+    }
+    private fun appendLivePcm(pcm: ByteArray) {
+        if (!translationLiveTranslate || liveTranslateBusy || pcm.isEmpty()) return
+        val asr = chineseAsr ?: return
+        val chunk = synchronized(livePcmLock) {
+            if (!translationLiveTranslate || liveTranslateBusy) return
+            val merged = ByteArray(livePcmBuffer.size + pcm.size)
+            System.arraycopy(livePcmBuffer, 0, merged, 0, livePcmBuffer.size)
+            System.arraycopy(pcm, 0, merged, livePcmBuffer.size, pcm.size)
+            if (merged.size < 3200) {
+                livePcmBuffer = merged
+                null
+            } else {
+                livePcmBuffer = ByteArray(0)
+                merged
+            }
+        } ?: return
+        asr.push(chunk)
+    }
+    private fun onLiveChineseFinal(text: String) {
+        if (!translationLiveTranslate || isDestroyed) return
+        val spoken = text.trim()
+        val chars = spoken.count { it.code in 0x4E00..0x9FFF }
+        if (chars < 2) return
+        if (spoken.length > ChineseToEnglish.MAX_CHARS) {
+            append("实时中译英：一句超过 ${ChineseToEnglish.MAX_CHARS} 字，已跳过")
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (spoken == liveLastText && now - liveLastTextAt < 4_000L) return
+        liveLastText = spoken
+        liveLastTextAt = now
+        if (liveUtterances.size >= 2) {
+            append("实时中译英：上一段还在处理，丢弃：$spoken")
+            return
+        }
+        liveUtterances.addLast(spoken)
+        append("实时中译英识别：$spoken")
+        drainLiveUtterances()
+    }
+    private fun drainLiveUtterances() {
+        if (!translationLiveTranslate || liveTranslateBusy) return
+        val text = liveUtterances.removeFirstOrNull() ?: return
+        if (!connected) {
+            liveUtterances.clear()
+            return
+        }
+        liveTranslateBusy = true
+        chineseAsr?.setPaused(true)
+        synchronized(livePcmLock) { livePcmBuffer = ByteArray(0) }
+        result.text = "实时中译英：正在翻译 $text"
+        beginChineseToEnglish(text, speakOnce = true)
+    }
+    private fun deliverLiveEnglish(track: TranslationTrack) {
+        if (!translationLiveTranslate) {
+            finishLiveUtterance()
+            return
+        }
+        if (!connected) {
+            append("实时中译英：设备已断开，英文未下发")
+            finishLiveUtterance()
+            return
+        }
+        val sender = translationSender
+        if (sender == null || !sender.setTrack(track)) {
+            append("实时中译英：英文音频无法下发")
+            finishLiveUtterance()
+            return
+        }
+        result.text = "实时中译英：正在下发英文…"
+        val seconds = String.format(Locale.US, "%.1f", track.durationSeconds)
+        append("实时中译英：下发 ${track.label}，${track.frameCount} 帧，约 $seconds 秒")
+        val started = sender.start(repeat = false) {
+            runOnUiThread {
+                if (!translationLiveTranslate) return@runOnUiThread
+                append("实时中译英：英文已下发，稍后继续听")
+                handler.removeCallbacks(liveResumeListening)
+                handler.postDelayed(liveResumeListening, 1_000L)
+            }
+        }
+        if (!started) finishLiveUtterance()
+    }
+    private fun resumeLiveListening() {
+        if (!translationLiveTranslate || isDestroyed) return
+        finishLiveUtterance()
+    }
+    private fun finishLiveUtterance() {
+        if (!translationLiveTranslate || isDestroyed) {
+            liveTranslateBusy = false
+            return
+        }
+        liveTranslateBusy = false
+        synchronized(livePcmLock) { livePcmBuffer = ByteArray(0) }
+        chineseAsr?.setPaused(false)
+        if (liveUtterances.isEmpty()) result.text = "实时中译英：正在听中文…"
+        drainLiveUtterances()
+    }
+
     private fun startTranslationReturnMode() {
         if (!connected) { error("请先连接设备"); return }
         if (meetingLive) stopMeetingLive("切换到翻译模式回传")
@@ -1383,7 +1792,20 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
     }
     private fun stopTranslationMode(message: String) {
-        if (!translationMode && !translationReturnLive && translationSender == null) return
+        if (!translationMode && !translationReturnLive && !translationLiveTranslate && translationSender == null) return
+        handler.removeCallbacks(liveResumeListening)
+        val wasLive = translationLiveTranslate
+        translationLiveTranslate = false
+        liveTranslateBusy = false
+        liveUtterances.clear()
+        liveLastText = ""
+        synchronized(livePcmLock) { livePcmBuffer = ByteArray(0) }
+        chineseAsr?.close()
+        chineseAsr = null
+        if (translationPreparing || translationWavConverting) {
+            translationPrepId++
+            translationPreparing = false
+        }
         if (translationMode && connected) {
             ble.send(FactoryProtocol.sysWork(FactoryProtocol.SYS_WORK_TRANSLATE, 0))
             append("TX 翻译模式业务关闭：CMD=02 KEY=08 Mode=02 Status=00")
@@ -1396,11 +1818,12 @@ class MainActivity : Activity(), BleTransport.Listener {
         handler.removeCallbacks(translationReturnNoDataTimeout)
         translationSender?.stop()
         translationSender = null
-        if (wasTranslationReturnLive) {
+        if (wasTranslationReturnLive || wasLive) {
             meetingOpusParser.reset()
             meetingPlayer?.stopAndPlay()
             meetingPlayer = null
-            append("翻译模式回传已停止；收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已解码播放 ${meetingOpusFrames} 帧")
+            val what = if (wasLive) "实时中译英" else "翻译模式回传"
+            append("$what 已停止；收到 ${meetingBlePackets} 包 / ${meetingBleBytes} B，已处理 ${meetingOpusFrames} 帧")
         }
         val saved = closeOpusRecorder()
         if (saved != null) {
@@ -1991,5 +2414,5 @@ class MainActivity : Activity(), BleTransport.Listener {
         batteryDialog?.show()
     }
     private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    override fun onDestroy(){translationPrepId++;translationPreparing=false;releaseEnglishTts();scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
