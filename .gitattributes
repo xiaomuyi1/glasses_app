@@ -1,0 +1,4 @@
+# Keep Vosk text model resources byte-stable on Windows and Unix.
+app/src/main/assets/vosk-cn/**/*.conf text eol=lf
+app/src/main/assets/vosk-cn/**/*.int text eol=lf
+app/src/main/assets/vosk-cn/**/*.stats text eol=lf
