@@ -67,6 +67,8 @@ object FactoryProtocol {
     fun streamStart() = frame(CMD_STREAM, 2, byteArrayOf(4, 1))
     fun streamStop() = frame(CMD_STREAM, 2, byteArrayOf(4, 2))
     fun queryWear() = frame(CMD_GET, KEY_WEAR)
+    /** 产测导通检测：CMD=0xFF、KEY=0x0A、Mode=3，检测图片对应的 EL1+EL2+RLD。 */
+    fun queryAfeConductivity() = frame(CMD_FACTORY, KEY_BIO, byteArrayOf(3, 1, 2))
     fun getMusicVolume() = frame(CMD_GET, KEY_MUSIC_VOLUME)
     /** 音量控制：0 减一级，1 加一级；设备音量范围为 1～10。 */
     fun setMusicVolume(volumeCtrl: Int) = frame(CMD_SET, KEY_MUSIC_VOLUME, byteArrayOf((volumeCtrl and 1).toByte()))

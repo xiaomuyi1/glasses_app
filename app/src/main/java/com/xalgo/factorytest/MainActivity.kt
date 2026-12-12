@@ -32,6 +32,11 @@ class MainActivity : Activity(), BleTransport.Listener {
     private companion object {
         // Soft translucent red glass used for all failed test tiles.
         const val FAIL_TILE_COLOR: Int = 0xD9E8B8C1.toInt()
+        // AFE 佩戴只展示最终结果：绿=通过，红=失败。
+        const val AFE_PASS_TILE_COLOR: Int = 0xFF81C784.toInt()
+        const val AFE_FAIL_TILE_COLOR: Int = 0xFFE57373.toInt()
+        const val AFE_PASS_TEXT_COLOR: Int = 0xFF1B5E20.toInt()
+        const val AFE_FAIL_TEXT_COLOR: Int = 0xFFB71C1C.toInt()
         // Picker request code for “翻译模式 → 选择 WAV 替换播放”.
         const val REQ_TRANSLATION_WAV: Int = 0x7A31
     }
@@ -50,6 +55,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private val queue = ArrayDeque<TestStep>()
     private var current: TestStep? = null
     private var testing = false
+    private var afeSingleRun = false
     private var connected = false
     private var rssiMin = -120
     private var rssiMax = 0
@@ -215,7 +221,16 @@ class MainActivity : Activity(), BleTransport.Listener {
     private val micPerfFinish = Runnable { if (micPerfActive && !micPerfAwaitingAck) completeMicPerformance() }
     private val micPerfStart = Runnable { startMicTonePlayback() }
     private val micPerfPlaybackTimeout = Runnable { if (micPerfActive) finishMicPerformance(false, "1 kHz 测试音播放超时") }
-    private data class TestStep(val name: String, val cmd: ByteArray, val expectCmd: Int, val expectKey: Int, val timeout: Long = 3000, val check: (FactoryProtocol.Parsed) -> Pair<Boolean,String>, val afterWriteDelayMs: Long = 0)
+    private data class TestStep(
+        val name: String,
+        val cmd: ByteArray,
+        val expectCmd: Int,
+        val expectKey: Int,
+        val timeout: Long = 3000,
+        val check: (FactoryProtocol.Parsed) -> Pair<Boolean,String>,
+        val afterWriteDelayMs: Long = 0,
+        val beforeWriteDelayMs: Long = 0
+    )
     private fun dp(v:Int)= (v*resources.displayMetrics.density).toInt()
     private fun tv(text:String,size:Float=14f)=TextView(this).apply{this.text=text;setTextSize(size);setPadding(dp(8),dp(5),dp(8),dp(5))}
     private fun button(text:String, on:()->Unit)=Button(this).apply{this.text=text;setOnClickListener{on()}}
@@ -525,8 +540,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (name == "喇叭") { startSpeakerTest(); return }
         if (name == "Mic性能") { startMicPerformanceTest(); return }
         if (name == "电极噪声") { startElectrodeNoiseTest(); return }
+        if (name == "AFE 佩戴") { startAfeWearTest(); return }
         val step = tileStep(name) ?: return
-        activeTile = name; setTile(name, 0xFFFFE082.toInt()); testing = true; current = step; result.text = "测试中：$name"
+        activeTile = name; setTile(name, 0xFFFFE082.toInt()); testing = true; current = step
+        result.setTextColor(Color.BLACK); result.text = "测试中：$name"
         append("TX $name: ${FactoryProtocol.hex(step.cmd)}")
         if (name == "重启" || name == "关机" || name == "恢复出厂") {
             if (ble.send(step.cmd)) finishStep(true, "${name}指令已发送")
@@ -535,6 +552,26 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         if (!ble.send(step.cmd)) finishStep(false, "BLE 写入失败")
         else handler.postDelayed({ if (testing && current === step) finishStep(false, "等待响应超时") }, step.timeout)
+    }
+
+    /** 单项 AFE 佩戴检测：开流预热后执行 0xFF/0x0A Mode=3，默认 EL1+EL2+RLD。 */
+    private fun startAfeWearTest() {
+        if (!connected || !factoryMode || testing) return
+        queue.clear()
+        queue.add(step("启动 AFE 佩戴检测", FactoryProtocol.streamStart(), 0x05, 0x02) {
+            true to "已启动，等待导通检测"
+        })
+        queue.add(afeWearStep())
+        queue.add(step("停止 AFE 佩戴检测", FactoryProtocol.streamStop(), 0x05, 0x02) {
+            true to "已停止"
+        })
+        afeSingleRun = true
+        activeTile = "AFE 佩戴"
+        setTile(activeTile, 0xFFFFE082.toInt())
+        testing = true
+        result.setTextColor(Color.BLACK)
+        result.text = "测试中：AFE 佩戴"
+        nextStep()
     }
     private fun confirmRestoreFactory() {
         AlertDialog.Builder(this)
@@ -1013,7 +1050,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         "VAD" -> generic(name, FactoryProtocol.KEY_VAD)
         "喇叭" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" }
         "BioAFE" -> step(name, FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} status=${p.payload.getOrNull(1)?.toInt()}" }
-        "AFE 佩戴" -> step(name, FactoryProtocol.queryWear(), 0x03, 0x09, 3000) { p -> parseWear(p) }
+        "AFE 佩戴" -> afeWearStep()
         "重启" -> step(name, FactoryProtocol.devicePower(2), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 2000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "重启指令已接受" }
         "关机" -> step(name, FactoryProtocol.devicePower(1), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 2000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "关机指令已接受" }
         "恢复出厂" -> step(name, FactoryProtocol.restoreFactory(), FactoryProtocol.CMD_DEVICE, FactoryProtocol.KEY_DEVICE_STATUS, 3000) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "恢复出厂指令已接受" }
@@ -2112,7 +2149,27 @@ class MainActivity : Activity(), BleTransport.Listener {
         result.text = "OPS 传输中：$opsReceived / ${if (opsExpected > 0) opsExpected else "?"} B，速率 $speedText，用时 $elapsedText"
         if (showLog) append("OPS 传输速率：$speedText，累计 $opsReceived B，用时 $elapsedText")
     }
-    private fun step(name:String,cmd:ByteArray,ec:Int,ek:Int,timeout:Long=3000,check:(FactoryProtocol.Parsed)->Pair<Boolean,String>)=TestStep(name,cmd,ec,ek,timeout,check)
+    private fun step(
+        name:String,
+        cmd:ByteArray,
+        ec:Int,
+        ek:Int,
+        timeout:Long=3000,
+        afterWriteDelayMs:Long=0,
+        beforeWriteDelayMs:Long=0,
+        check:(FactoryProtocol.Parsed)->Pair<Boolean,String>
+    ) = TestStep(name,cmd,ec,ek,timeout,check,afterWriteDelayMs,beforeWriteDelayMs)
+
+    /** 图片箭头对应的产测导通协议：0xFF/0x0A、Mode=3，默认 EL1+EL2+RLD。 */
+    private fun afeWearStep() = step(
+        name = "AFE 佩戴",
+        cmd = FactoryProtocol.queryAfeConductivity(),
+        ec = FactoryProtocol.CMD_FACTORY,
+        ek = FactoryProtocol.KEY_BIO,
+        timeout = 3000,
+        check = { p -> parseAfeConductivity(p) },
+        beforeWriteDelayMs = 1000
+    )
     private fun beginElectrodeNoiseMonitoring() {
         current = null
         queue.clear()
@@ -2310,30 +2367,55 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["BioAFE 状态"]!!.isChecked) queue.add(step("BioAFE 状态", FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(2)), 0xFF, FactoryProtocol.KEY_BIO) { p -> (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "ic_type=${p.payload.getOrNull(0)?.toInt()} ic_status=${p.payload.getOrNull(1)?.toInt()}" })
         if (checks["AFE 佩戴"]!!.isChecked) {
             queue.add(step("启动 AFE 佩戴检测", FactoryProtocol.streamStart(), 0x05, 0x02) { true to "已启动，等待佩戴状态" })
-            queue.add(step("AFE 佩戴", FactoryProtocol.queryWear(), 0x03, 0x09, 2000) { p -> parseWear(p) })
+            queue.add(afeWearStep())
             queue.add(step("停止 AFE 佩戴检测", FactoryProtocol.streamStop(), 0x05, 0x02) { true to "已停止" })
         }
         queue.add(step("退出厂测", FactoryProtocol.exit(), 0xFF, 0x01) { p -> (p.payload.firstOrNull()?.toInt() == 0) to "设备已退出厂测模式" })
+        afeSingleRun = false
         testing = true
+        result.setTextColor(Color.BLACK)
         result.text = "结果：测试中"
         nextStep()
     }
-    private fun parseWear(p: FactoryProtocol.Parsed): Pair<Boolean, String> {
-        if (p.payload.size >= 9 && p.payload[0].toInt() == 1) {
-            val vals = p.payload.takeLast(7).map { it.toInt() and 255 }
-            return vals.all { it == 1 || it == 9 || it == 11 || it == 13 } to "电极状态 ${vals.joinToString()}"
-        }
-        return (p.payload.size >= 2 && p.payload[1].toInt() == 1) to "佩戴状态=${p.payload.getOrNull(1)?.toInt()}"
+    private fun parseAfeConductivity(p: FactoryProtocol.Parsed): Pair<Boolean, String> {
+        if (p.payload.size < 3) return false to "导通应答长度不足：${p.payload.size} B"
+        val icType = p.payload[0].toInt() and 255
+        val icStatus = p.payload[1].toInt() and 255
+        val wearStatus = p.payload[2].toInt() and 255
+        val pass = icType != 0 && icStatus == 1 && wearStatus == 1
+        return pass to "ic_type=$icType ic_status=$icStatus wear_status=$wearStatus（EL1+EL2+RLD）"
     }
     private fun nextStep() {
         if (!testing) return
-        if (queue.isEmpty()) { testing = false; result.text = "结果：PASS"; append("全部测试 PASS"); return }
+        if (queue.isEmpty()) {
+            testing = false
+            if (!afeSingleRun) result.text = "结果：PASS"
+            afeSingleRun = false
+            append("全部测试 PASS")
+            return
+        }
         current = queue.removeFirst()
         val c = current!!
         append("TX ${c.name}: ${FactoryProtocol.hex(c.cmd)}")
         if (c.name == "重启" || c.name == "关机" || c.name == "恢复出厂") {
             if (ble.send(c.cmd)) finishStep(true, "${c.name}指令已发送")
             else finishStep(false, "BLE 写入失败")
+            return
+        }
+        if (c.beforeWriteDelayMs > 0) {
+            if (c.name != "AFE 佩戴") result.text = "测试中：${c.name}，AFE 预热 ${c.beforeWriteDelayMs / 1000} 秒"
+            if (c.name != "AFE 佩戴") append("${c.name}将在 ${c.beforeWriteDelayMs}ms 后发送导通检测指令")
+            handler.postDelayed({
+                if (!testing || current !== c) return@postDelayed
+                if (!ble.send(c.cmd)) {
+                    finishStep(false, "BLE 写入失败")
+                } else {
+                    if (c.name != "AFE 佩戴") result.text = "测试中：${c.name}，等待导通响应"
+                    handler.postDelayed({
+                        if (testing && current === c) finishStep(false, "等待响应超时")
+                    }, c.timeout)
+                }
+            }, c.beforeWriteDelayMs)
             return
         }
         if (c.afterWriteDelayMs > 0) {
@@ -2358,8 +2440,11 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
     private fun finishStep(pass: Boolean, value: String) {
         val c = current ?: return
+        val afeWear = c.name == "AFE 佩戴"
+        val afeAux = c.name == "启动 AFE 佩戴检测" || c.name == "停止 AFE 佩戴检测"
         handler.removeCallbacksAndMessages(null)
-        append("${c.name}: ${if (pass) "PASS" else "FAIL"} - $value")
+        if (afeWear) append("AFE 佩戴: ${if (pass) "PASS" else "FAIL"}")
+        else if (!afeAux) append("${c.name}: ${if (pass) "PASS" else "FAIL"} - $value")
         if (c.name == "电池") showBatteryVoltage(value, pass)
         if (electrodeNoiseActive && !pass) {
             finishElectrodeNoise(false, value)
@@ -2381,18 +2466,34 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         if (c.name == "进入厂测") { factoryMode = pass }
         if (c.name == "退出厂测" && pass) { factoryMode = false }
-        if (c.name != "进入厂测" && c.name != "退出厂测") {
-            val state = if (!pass) FAIL_TILE_COLOR
-                else if (electrodeNoiseActive) 0xFFFFE082.toInt()
-                else 0xFFC8E6C9.toInt()
+        if (c.name != "进入厂测" && c.name != "退出厂测" && !afeAux) {
+            val state = when {
+                afeWear -> if (pass) AFE_PASS_TILE_COLOR else AFE_FAIL_TILE_COLOR
+                !pass -> FAIL_TILE_COLOR
+                electrodeNoiseActive -> 0xFFFFE082.toInt()
+                else -> 0xFFC8E6C9.toInt()
+            }
             setTile(activeTile, state)
         }
         if (c.name == "进入厂测" || c.name == "退出厂测") setFactoryTile(if (pass) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
+        // AFE 佩戴只显示最终结果：PASS 绿色，FAIL 红色。
+        if (afeWear) {
+            result.setTextColor(if (pass) AFE_PASS_TEXT_COLOR else AFE_FAIL_TEXT_COLOR)
+            result.text = if (pass) "AFE 佩戴：PASS" else "AFE 佩戴：FAIL"
+        }
         if (!pass) {
             testing = false
             queue.clear()
             current = null
-            result.text = "结果：FAIL（${c.name}）"
+            afeSingleRun = false
+            if (c.name.contains("AFE 佩戴")) {
+                ble.send(FactoryProtocol.streamStop())
+                append("AFE 佩戴失败，已发送停止 AFE 采集")
+            }
+            if (!afeWear) {
+                result.setTextColor(Color.BLACK)
+                result.text = "结果：FAIL（${c.name}）"
+            }
             if (c.name.startsWith("电极噪声")) {
                 ble.send(FactoryProtocol.streamStop())
                 ble.send(FactoryProtocol.command(FactoryProtocol.KEY_BIO, byteArrayOf(0)))
@@ -2413,6 +2514,6 @@ class MainActivity : Activity(), BleTransport.Listener {
             .create()
         batteryDialog?.show()
     }
-    private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.text="结果：已停止";append(reason)}
+    private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;afeSingleRun=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.setTextColor(Color.BLACK);result.text="结果：已停止";append(reason)}
     override fun onDestroy(){translationPrepId++;translationPreparing=false;releaseEnglishTts();scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }
