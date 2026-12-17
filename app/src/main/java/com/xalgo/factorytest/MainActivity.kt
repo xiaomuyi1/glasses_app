@@ -73,6 +73,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var speakerDialog: AlertDialog? = null
     private var ledDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
+    private var chargeDialog: AlertDialog? = null
     private var dmicEnergyDialog: AlertDialog? = null
     private var dmicEnergyContent: LinearLayout? = null
     private var dmicQuietEnergy: Pair<Boolean, String>? = null
@@ -580,6 +581,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         ledDialog = null
         batteryDialog?.dismiss()
         batteryDialog = null
+        chargeDialog?.dismiss()
+        chargeDialog = null
         electrodeNoiseDialog?.dismiss()
         electrodeNoiseDialog = null
         electrodeWaveViews = null
@@ -2543,8 +2546,51 @@ class MainActivity : Activity(), BleTransport.Listener {
             finishElectrodeNoise(false, "原始波形人工确认不通过")
         }
     }
-    private fun battery():TestStep=step("电池",FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),0xFF,FactoryProtocol.KEY_BATTERY){p->if(p.payload.size<6)false to "响应长度不足" else {val l=FactoryProtocol.u16(p.payload,1);val r=FactoryProtocol.u16(p.payload,4);(l in batteryMin..batteryMax&&r in batteryMin..batteryMax) to "左 ${l}mV / 右 ${r}mV"}}
-    private fun charge():TestStep=step("充电",FactoryProtocol.command(FactoryProtocol.KEY_CHARGE),0xFF,FactoryProtocol.KEY_CHARGE){p->if(p.payload.size<5)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1&&p.payload[2].toInt()!=0;ok to "状态=${p.payload[2].toInt()} 电流=${FactoryProtocol.u16(p.payload,3)}mA"}}
+    private fun battery(): TestStep = step(
+        "电池",
+        FactoryProtocol.command(FactoryProtocol.KEY_BATTERY),
+        0xFF,
+        FactoryProtocol.KEY_BATTERY
+    ) { p ->
+        if (p.payload.size < 6) {
+            false to "响应长度不足"
+        } else {
+            val right = FactoryProtocol.u16(p.payload, 1)
+            val left = FactoryProtocol.u16(p.payload, 3)
+            val pass = right in batteryMin..batteryMax && left in batteryMin..batteryMax
+            pass to "右 ${right}mV / 左 ${left}mV"
+        }
+    }
+
+    private fun charge(): TestStep = step(
+        "充电",
+        FactoryProtocol.command(FactoryProtocol.KEY_CHARGE),
+        0xFF,
+        FactoryProtocol.KEY_CHARGE
+    ) { p ->
+        if (p.payload.size < 18) {
+            false to "响应长度不足"
+        } else {
+            val status = p.payload[1].toInt() and 0xFF
+            val rightVoltage = FactoryProtocol.u16(p.payload, 2)
+            val leftVoltage = FactoryProtocol.u16(p.payload, 4)
+            val rightCurrent = FactoryProtocol.u16(p.payload, 6)
+            val leftCurrent = FactoryProtocol.u16(p.payload, 8)
+            val rightFault = FactoryProtocol.u32(p.payload, 10)
+            val leftFault = FactoryProtocol.u32(p.payload, 14)
+            val pass = status == 1 && rightFault == 0L && leftFault == 0L
+            val detail = listOf(
+                "status=$status（${chargeStatusDescription(status)}）",
+                "右电池电压：${rightVoltage}mV",
+                "右充电电流：${rightCurrent}mA",
+                "右充电错误：${chargeFaultText(rightFault)}",
+                "左电池电压：${leftVoltage}mV",
+                "左充电电流：${leftCurrent}mA",
+                "左充电错误：${chargeFaultText(leftFault)}"
+            ).joinToString(" | ")
+            pass to detail
+        }
+    }
     private fun gsensor():TestStep=step("G-sensor",FactoryProtocol.command(FactoryProtocol.KEY_GSENSOR),0xFF,FactoryProtocol.KEY_GSENSOR){p->if(p.payload.size<8)false to "响应长度不足" else {val x=FactoryProtocol.i16(p.payload,2);val y=FactoryProtocol.i16(p.payload,4);val z=FactoryProtocol.i16(p.payload,6);(x in accXMin..accXMax&&y in accYMin..accYMax&&z in accZMin..accZMax) to "ACC $x,$y,$z"}}
     private fun temp():TestStep=step("温度",FactoryProtocol.command(FactoryProtocol.KEY_TEMP),0xFF,FactoryProtocol.KEY_TEMP){p->if(p.payload.size<4)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1;val v=FactoryProtocol.u16(p.payload,2)/100.0;ok to "%.2f °C".format(Locale.US,v)}}
     private fun ledStep(): TestStep = step(
@@ -2652,6 +2698,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (afeWear) append("AFE 佩戴: ${if (pass) "PASS" else "FAIL"}")
         else if (!afeAux) append("${c.name}: ${if (pass) "PASS" else "FAIL"} - $value")
         if (c.name == "电池") showBatteryVoltage(value, pass)
+        if (c.name == "充电") showChargeResult(value, pass)
         if (c.name == "mic能量 静音能量") {
             dmicQuietEnergy = pass to value
         }
@@ -2732,6 +2779,60 @@ class MainActivity : Activity(), BleTransport.Listener {
             .setPositiveButton("确定", null)
             .create()
         batteryDialog?.show()
+    }
+    private fun showChargeResult(value: String, pass: Boolean) {
+        chargeDialog?.dismiss()
+        chargeDialog = AlertDialog.Builder(this)
+            .setTitle("充电测试 ${if (pass) "PASS" else "FAIL"}")
+            .setMessage(value.replace(" | ", "\n"))
+            .setPositiveButton("关闭", null)
+            .create()
+        chargeDialog?.show()
+    }
+    private fun chargeStatusDescription(status: Int): String = when (status) {
+        0 -> "没充电"
+        1 -> "充电中"
+        2 -> "充满"
+        else -> "未知"
+    }
+    private fun chargeFaultText(fault: Long): String =
+        "fault:0x%X (%s)".format(Locale.US, fault, chargeFaultReason(fault))
+    private fun chargeFaultReason(fault: Long): String {
+        val protStatus = ((fault ushr 16) and 0xFFFFL).toInt()
+        val protAlrt = (fault and 0xFFFFL).toInt()
+        fun has(value: Int, bit: Int) = (value and (1 shl bit)) != 0
+        return when {
+            fault == 0L -> "No fault"
+            has(protStatus, 15) -> "Charge watchdog timeout"
+            has(protStatus, 14) -> "Overtemperature for charging"
+            has(protStatus, 13) -> "Full charge detected"
+            has(protStatus, 12) -> "Undertemperature for charging"
+            has(protStatus, 11) -> "Overvoltage protection"
+            has(protStatus, 10) -> "Overcharge current protection"
+            has(protStatus, 9) -> "Q overflow protection"
+            has(protStatus, 8) -> "Prequal timeout or leakage fault"
+            has(protStatus, 7) -> "charging blocked"
+            has(protStatus, 6) -> "Permanent failure"
+            has(protStatus, 5) -> "Die overtemperature or charging undervoltage"
+            has(protStatus, 4) -> "Overtemperature for discharging"
+            has(protStatus, 3) -> "Undervoltage protection"
+            has(protStatus, 2) -> "Overdischarge current protection"
+            has(protStatus, 1) -> "Discharging blocked or undertemperature"
+            has(protStatus, 0) -> "Shutdown event"
+            has(protAlrt, 15) -> "Charge watchdog timeout or leakage fault"
+            has(protAlrt, 14) -> "Overtemperature for charging"
+            has(protAlrt, 13) -> "Full charge detected"
+            has(protAlrt, 12) -> "Undertemperature for charging"
+            has(protAlrt, 11) -> "Overvoltage protection"
+            has(protAlrt, 10) -> "Overcharge current protection"
+            has(protAlrt, 9) -> "Q overflow protection"
+            has(protAlrt, 6) -> "Temperature region change"
+            has(protAlrt, 5) -> "Die overtemperature"
+            has(protAlrt, 4) -> "Overtemperature for discharging"
+            has(protAlrt, 3) -> "Undervoltage protection"
+            has(protAlrt, 2) -> "Overdischarge current protection"
+            else -> "Unknown protection fault"
+        }
     }
     private fun showDmicEnergy(state: String, failure: String?) {
         val title = "mic能量 $state"
