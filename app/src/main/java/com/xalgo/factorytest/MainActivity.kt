@@ -71,7 +71,14 @@ class MainActivity : Activity(), BleTransport.Listener {
     private var volumeLevelBars: Array<TextView>? = null
     private var speakerStage = 0 // 1: waiting for left confirmation, 2: waiting for right confirmation
     private var speakerDialog: AlertDialog? = null
+    private var ledDialog: AlertDialog? = null
     private var batteryDialog: AlertDialog? = null
+    private var dmicEnergyDialog: AlertDialog? = null
+    private var dmicEnergyContent: LinearLayout? = null
+    private var dmicQuietEnergy: Pair<Boolean, String>? = null
+    private var dmicStandardEnergy: Pair<Boolean, String>? = null
+    private var dmicQuietValues: List<Int>? = null
+    private var dmicStandardValues: List<Int>? = null
     private var electrodeNoiseDialog: AlertDialog? = null
     private var electrodeNoiseActive = false
     private var electrodeNoiseStartedAt = 0L
@@ -197,6 +204,10 @@ class MainActivity : Activity(), BleTransport.Listener {
     }
     private val opsPacketSize = 4 * 1024
     private val opsMaxPayload = opsPacketSize - 8 - 2 // packet header + CRC16
+    private var dmicQuietMin = 1000
+    private var dmicQuietMax = 2147483647
+    private var dmicStandardMin = 1000
+    private var dmicStandardMax = 2147483647
     private var micAmpMinDb = -18.0
     private var micAmpMaxDb = -11.0
     private var micPeakMinDb = -14.0
@@ -228,7 +239,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         val expectKey: Int,
         val timeout: Long = 3000,
         val check: (FactoryProtocol.Parsed) -> Pair<Boolean,String>,
-        val afterWriteDelayMs: Long = 0,
+        val afterResponseDelayMs: Long = 0,
         val beforeWriteDelayMs: Long = 0
     )
     private fun dp(v:Int)= (v*resources.displayMetrics.density).toInt()
@@ -282,25 +293,83 @@ class MainActivity : Activity(), BleTransport.Listener {
             visibility = View.GONE
         }
         root.addView(connectedDevice, LinearLayout.LayoutParams(-1, -2))
-        root.addView(button("参数设置") { showParameterDialog() }, LinearLayout.LayoutParams(-1, dp(44)))
 
-        val grid = GridLayout(this).apply { columnCount = 4; rowCount = 6; useDefaultMargins = true; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        val names = listOf("产测", "固件版本", "蓝牙 MAC", "电池", "充电", "G-sensor", "NAND", "Mic性能", "VAD", "喇叭", "BioAFE", "电极噪声", "OPS音频", "会议纪要", "翻译模式", "AFE 佩戴", "设置时间", "工作状态", "音量", "重启", "关机", "恢复出厂", "OTA升级")
-        names.forEach { name ->
-            val tile = TextView(this).apply {
-                text = if (name == "产测") "进入产测" else name; textSize = 13f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; isClickable = true
-                setPadding(dp(3), dp(3), dp(3), dp(3)); background = tileBackground(0xB8FFFFFF.toInt())
-                setOnClickListener { onTileClicked(name) }
-            }
-            tiles[name] = tile
-            grid.addView(tile, GridLayout.LayoutParams().apply { width = 0; height = dp(58); columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f); setMargins(dp(2), dp(2), dp(2), dp(2)) })
+        val pageOneNames = listOf(
+            "产测", "固件版本", "蓝牙 MAC", "LED", "电池", "充电", "G-sensor", "NAND",
+            "VAD", "mic能量", "Mic性能", "喇叭", "BioAFE", "电极噪声", "翻译模式",
+            "AFE 佩戴", "音量", "重启", "关机", "OTA升级"
+        )
+        val pageTwoNames = listOf("设置时间", "工作状态", "OPS音频", "会议纪要", "恢复出厂")
+        val pageOne = makeTilePage(pageOneNames)
+        val pageTwo = makeTilePage(pageTwoNames)
+        val pageHolder = FrameLayout(this)
+        pageHolder.addView(pageOne, FrameLayout.LayoutParams(-1, -1))
+        pageHolder.addView(pageTwo, FrameLayout.LayoutParams(-1, -1))
+        pageTwo.visibility = View.GONE
+        val pageOneButton = button("第一页 · 测试") {}
+        val pageTwoButton = button("第二页 · 工具") {}
+        fun selectPage(secondPage: Boolean) {
+            pageOne.visibility = if (secondPage) View.GONE else View.VISIBLE
+            pageTwo.visibility = if (secondPage) View.VISIBLE else View.GONE
+            pageOneButton.background = tileBackground(if (secondPage) 0xB8FFFFFF.toInt() else 0xFFB3E5FC.toInt())
+            pageTwoButton.background = tileBackground(if (secondPage) 0xFFB3E5FC.toInt() else 0xB8FFFFFF.toInt())
+            pageOneButton.isSelected = !secondPage
+            pageTwoButton.isSelected = secondPage
         }
-        root.addView(ScrollView(this).apply { addView(grid) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        pageOneButton.setTextColor(Color.BLACK)
+        pageTwoButton.setTextColor(Color.BLACK)
+        pageOneButton.textSize = 11f
+        pageTwoButton.textSize = 11f
+        pageOneButton.setOnClickListener { selectPage(false) }
+        pageTwoButton.setOnClickListener { selectPage(true) }
+        selectPage(false)
+        // Share the existing parameter row so paging does not reduce the height
+        // available to the original 4-column test grid.
+        val navigation = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        navigation.addView(
+            button("参数设置") { showParameterDialog() },
+            LinearLayout.LayoutParams(0, dp(44), 1.2f)
+        )
+        navigation.addView(pageOneButton, LinearLayout.LayoutParams(0, dp(36), 0.9f))
+        navigation.addView(pageTwoButton, LinearLayout.LayoutParams(0, dp(36), 0.9f))
+        root.addView(navigation, LinearLayout.LayoutParams(-1, dp(44)))
+        root.addView(pageHolder, LinearLayout.LayoutParams(-1, 0, 1f))
         result = tv("待机", 17f).apply { setTextColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(6)) }
         root.addView(result)
         log = tv("", 11f).apply { setTextColor(Color.DKGRAY); setTextIsSelectable(true) }
         root.addView(ScrollView(this).apply { addView(log) }, LinearLayout.LayoutParams(-1, dp(138)))
         setContentView(root)
+    }
+    private fun makeTilePage(names: List<String>): ScrollView {
+        val grid = GridLayout(this).apply {
+            columnCount = 4
+            rowCount = (names.size + 3) / 4
+            useDefaultMargins = true
+            alignmentMode = GridLayout.ALIGN_BOUNDS
+        }
+        names.forEach { name ->
+            val tile = TextView(this).apply {
+                text = if (name == "产测") "进入产测" else name
+                textSize = 13f
+                setTextColor(Color.BLACK)
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                background = tileBackground(0xB8FFFFFF.toInt())
+                setOnClickListener { onTileClicked(name) }
+            }
+            tiles[name] = tile
+            grid.addView(tile, GridLayout.LayoutParams().apply {
+                width = 0
+                height = dp(58)
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            })
+        }
+        return ScrollView(this).apply { addView(grid) }
     }
     private fun showScanDialog() {
         if (scanDialog?.isShowing == true) return
@@ -435,6 +504,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         row("ACC Y 下限", accYMin.toString()); row("ACC Y 上限", accYMax.toString())
         row("ACC Z 下限", accZMin.toString()); row("ACC Z 上限", accZMax.toString())
         row("固件版本号", expectedVersion)
+        row("mic能量 静音下限", dmicQuietMin.toString()); row("mic能量 静音上限", dmicQuietMax.toString())
+        row("mic能量 标准声音下限", dmicStandardMin.toString()); row("mic能量 标准声音上限", dmicStandardMax.toString())
         row("Mic幅度下限 dBFS", micAmpMinDb.toString()); row("Mic幅度上限 dBFS", micAmpMaxDb.toString())
         row("Mic峰值下限 dBFS", micPeakMinDb.toString()); row("Mic峰值上限 dBFS", micPeakMaxDb.toString())
         row("Mic定频频率容差 Hz", micFreqToleranceHz.toString())
@@ -447,6 +518,8 @@ class MainActivity : Activity(), BleTransport.Listener {
             accYMin = int("ACC Y 下限", accYMin); accYMax = int("ACC Y 上限", accYMax)
             accZMin = int("ACC Z 下限", accZMin); accZMax = int("ACC Z 上限", accZMax)
             expectedVersion = text("固件版本号").ifBlank { expectedVersion }
+            dmicQuietMin = int("mic能量 静音下限", dmicQuietMin); dmicQuietMax = int("mic能量 静音上限", dmicQuietMax)
+            dmicStandardMin = int("mic能量 标准声音下限", dmicStandardMin); dmicStandardMax = int("mic能量 标准声音上限", dmicStandardMax)
             micAmpMinDb = text("Mic幅度下限 dBFS").toDoubleOrNull() ?: micAmpMinDb
             micAmpMaxDb = text("Mic幅度上限 dBFS").toDoubleOrNull() ?: micAmpMaxDb
             micPeakMinDb = text("Mic峰值下限 dBFS").toDoubleOrNull() ?: micPeakMinDb
@@ -482,6 +555,13 @@ class MainActivity : Activity(), BleTransport.Listener {
         micPerfDialog = null
         micPerfStatus = null
         micPerfWave = null
+        dmicEnergyDialog?.dismiss()
+        dmicEnergyDialog = null
+        dmicEnergyContent = null
+        dmicQuietEnergy = null
+        dmicStandardEnergy = null
+        dmicQuietValues = null
+        dmicStandardValues = null
         handler.removeCallbacksAndMessages(null)
         testing = false
         factoryMode = false
@@ -496,6 +576,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         activeTile = ""
         speakerDialog?.dismiss()
         speakerDialog = null
+        ledDialog?.dismiss()
+        ledDialog = null
         batteryDialog?.dismiss()
         batteryDialog = null
         electrodeNoiseDialog?.dismiss()
@@ -538,6 +620,8 @@ class MainActivity : Activity(), BleTransport.Listener {
         }
         if (testing) return
         if (name == "喇叭") { startSpeakerTest(); return }
+        if (name == "LED") { startLedTest(); return }
+        if (name == "mic能量") { startDmicTest(); return }
         if (name == "Mic性能") { startMicPerformanceTest(); return }
         if (name == "电极噪声") { startElectrodeNoiseTest(); return }
         if (name == "AFE 佩戴") { startAfeWearTest(); return }
@@ -833,6 +917,50 @@ class MainActivity : Activity(), BleTransport.Listener {
         else handler.postDelayed({ if (testing && current === s) finishStep(false, "等待左喇叭响应超时") }, s.timeout)
     }
 
+    private fun startLedTest() {
+        activeTile = "LED"
+        queue.clear()
+        current = ledStep()
+        testing = true
+        result.setTextColor(Color.BLACK)
+        result.text = "测试中：LED"
+        setTile("LED", 0xFFFFE082.toInt())
+        sendLedOnAndPrompt(current!!)
+    }
+
+    private fun sendLedOnAndPrompt(step: TestStep) {
+        append("TX LED 开启: ${FactoryProtocol.hex(FactoryProtocol.command(FactoryProtocol.KEY_LED, byteArrayOf(1)))}")
+        if (!ble.send(FactoryProtocol.command(FactoryProtocol.KEY_LED, byteArrayOf(1)))) {
+            finishStep(false, "LED 开启指令发送失败")
+            return
+        }
+        showLedPrompt()
+    }
+
+    private fun showLedPrompt() {
+        ledDialog?.dismiss()
+        ledDialog = AlertDialog.Builder(this)
+            .setTitle("LED测试")
+            .setMessage("请查看LED灯是否亮")
+            .setPositiveButton("是") { _, _ -> finishLedManual(true) }
+            .setNegativeButton("否") { _, _ -> finishLedManual(false) }
+            .setOnCancelListener { finishLedManual(false) }
+            .show()
+    }
+
+    private fun finishLedManual(userPass: Boolean) {
+        if (!testing || current?.name != "LED") return
+        ledDialog = null
+        val stop = FactoryProtocol.command(FactoryProtocol.KEY_LED, byteArrayOf(0))
+        val sent = ble.send(stop)
+        append("LED ${if (userPass) "确认点亮" else "确认未点亮"}，TX LED 关闭: ${FactoryProtocol.hex(stop)}")
+        if (!sent) {
+            finishStep(false, "LED 关闭指令发送失败")
+        } else {
+            finishStep(userPass, if (userPass) "LED 已确认点亮" else "LED 未点亮")
+        }
+    }
+
     private fun showSpeakerPrompt(channel: Int) {
         val side = if (channel == 1) "左" else "右"
         speakerDialog = AlertDialog.Builder(this)
@@ -868,6 +996,16 @@ class MainActivity : Activity(), BleTransport.Listener {
         speakerStage = 0
         setTile("喇叭", if (pass && sent) 0xFFC8E6C9.toInt() else FAIL_TILE_COLOR)
         result.text = if (pass && sent) "结果：喇叭 PASS" else "结果：喇叭 FAIL"
+    }
+    private fun startDmicTest() {
+        activeTile = "mic能量"
+        queue.clear()
+        queue.addAll(dmicSteps())
+        testing = true
+        result.setTextColor(Color.BLACK)
+        result.text = "测试中：mic能量 静音"
+        setTile("mic能量", 0xFFFFE082.toInt())
+        nextStep()
     }
     private fun startMicPerformanceTest() {
         if (micPerfActive) return
@@ -1043,6 +1181,7 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun tileStep(name: String): TestStep? = when (name) {
         "固件版本" -> versionStep(name)
         "蓝牙 MAC" -> step(name, FactoryProtocol.command(0x04), 0xFF, 0x04) { p -> true to p.payload.joinToString(":") { "%02X".format(it.toInt() and 255) } }
+        "LED" -> ledStep()
         "电池" -> battery()
         "充电" -> charge()
         "G-sensor" -> gsensor()
@@ -1214,12 +1353,20 @@ class MainActivity : Activity(), BleTransport.Listener {
             if (!electrodeProtocol) append("RX CMD=${p.cmd.toString(16).uppercase()} KEY=${p.key.toString(16).uppercase()} ${FactoryProtocol.hex(p.payload)}")
             if (!testing) return@runOnUiThread
             if (handleElectrodeNoiseFrame(p)) return@runOnUiThread
+            if (current?.name == "LED") return@runOnUiThread
             val c = current ?: return@runOnUiThread
-            if (c.afterWriteDelayMs > 0) return@runOnUiThread
             if (p.cmd != c.expectCmd || p.key != c.expectKey) return@runOnUiThread
             handler.removeCallbacksAndMessages(null)
             val (pass, value) = try { c.check(p) } catch (e: Exception) { false to "解析异常 ${e.message}" }
-            finishStep(pass, value)
+            if (pass && c.afterResponseDelayMs > 0) {
+                result.text = "测试中：${c.name}，设备已确认，采样等待 ${c.afterResponseDelayMs}ms"
+                append("${c.name}设备应答成功：$value；从设备确认时刻起等待 ${c.afterResponseDelayMs}ms")
+                handler.postDelayed({
+                    if (testing && current === c) finishStep(true, "$value；采样等待完成")
+                }, c.afterResponseDelayMs)
+            } else {
+                finishStep(pass, value)
+            }
         }
     }
 
@@ -2155,10 +2302,65 @@ class MainActivity : Activity(), BleTransport.Listener {
         ec:Int,
         ek:Int,
         timeout:Long=3000,
-        afterWriteDelayMs:Long=0,
+        afterResponseDelayMs:Long=0,
         beforeWriteDelayMs:Long=0,
         check:(FactoryProtocol.Parsed)->Pair<Boolean,String>
-    ) = TestStep(name,cmd,ec,ek,timeout,check,afterWriteDelayMs,beforeWriteDelayMs)
+    ) = TestStep(name,cmd,ec,ek,timeout,check,afterResponseDelayMs,beforeWriteDelayMs)
+
+    private fun dmicSteps(): List<TestStep> {
+        dmicQuietEnergy = null
+        dmicStandardEnergy = null
+        dmicQuietValues = null
+        dmicStandardValues = null
+        dmicEnergyDialog?.dismiss()
+        dmicEnergyDialog = null
+        dmicEnergyContent = null
+        fun setMode(name: String, mode: Byte, successText: String, settleMs: Long = 0) = step(
+            name,
+            FactoryProtocol.command(FactoryProtocol.KEY_DMIC, byteArrayOf(mode)),
+            FactoryProtocol.CMD_FACTORY,
+            FactoryProtocol.KEY_DMIC
+        ) { p ->
+            if (p.payload.size < 2) {
+                false to "模式响应长度不足"
+            } else {
+                val icType = p.payload[0].toInt() and 0xFF
+                val status = p.payload[1].toInt() and 0xFF
+                (status == 1) to "ic_type=$icType status=$status（$successText）"
+            }
+        }.copy(afterResponseDelayMs = settleMs)
+        fun energy(name: String) = step(
+            name,
+            FactoryProtocol.command(FactoryProtocol.KEY_DMIC, byteArrayOf(3)),
+            FactoryProtocol.CMD_FACTORY,
+            FactoryProtocol.KEY_DMIC
+        ) { p ->
+            if (p.payload.size < 18) {
+                false to "能量响应长度不足"
+            } else {
+                val raw = (0 until 4).map { FactoryProtocol.i32(p.payload, 2 + it * 4) }
+                // The device reports channel 1/2 in the opposite order of the glasses layout.
+                val values = listOf(raw[1], raw[0], raw[2], raw[3])
+                if (name.contains("静音")) dmicQuietValues = values else dmicStandardValues = values
+                val pass = p.payload[0].toInt() != 0 &&
+                    p.payload[1].toInt() == 1 &&
+                    values.all { value ->
+                        if (name.contains("静音")) value in dmicQuietMin..dmicQuietMax
+                        else value in dmicStandardMin..dmicStandardMax
+                    }
+                pass to values.mapIndexed { index, value -> "MIC${index + 1}: $value" }.joinToString("\n")
+            }
+        }
+        return listOf(
+            // The device starts a fresh energy window when it accepts mode 1/2.
+            // Wait from the acknowledged mode change, not from the BLE write callback.
+            setMode("mic能量 静音设置", 1, "静音采样已启动", settleMs = 2000),
+            energy("mic能量 静音能量"),
+            setMode("mic能量 标准声音设置", 2, "标准声音采样已启动", settleMs = 2000),
+            energy("mic能量 标准声音能量"),
+            setMode("mic能量 关闭", 0, "已关闭")
+        )
+    }
 
     /** 图片箭头对应的产测导通协议：0xFF/0x0A、Mode=3，默认 EL1+EL2+RLD。 */
     private fun afeWearStep() = step(
@@ -2345,6 +2547,20 @@ class MainActivity : Activity(), BleTransport.Listener {
     private fun charge():TestStep=step("充电",FactoryProtocol.command(FactoryProtocol.KEY_CHARGE),0xFF,FactoryProtocol.KEY_CHARGE){p->if(p.payload.size<5)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1&&p.payload[2].toInt()!=0;ok to "状态=${p.payload[2].toInt()} 电流=${FactoryProtocol.u16(p.payload,3)}mA"}}
     private fun gsensor():TestStep=step("G-sensor",FactoryProtocol.command(FactoryProtocol.KEY_GSENSOR),0xFF,FactoryProtocol.KEY_GSENSOR){p->if(p.payload.size<8)false to "响应长度不足" else {val x=FactoryProtocol.i16(p.payload,2);val y=FactoryProtocol.i16(p.payload,4);val z=FactoryProtocol.i16(p.payload,6);(x in accXMin..accXMax&&y in accYMin..accYMax&&z in accZMin..accZMax) to "ACC $x,$y,$z"}}
     private fun temp():TestStep=step("温度",FactoryProtocol.command(FactoryProtocol.KEY_TEMP),0xFF,FactoryProtocol.KEY_TEMP){p->if(p.payload.size<4)false to "响应长度不足" else {val ok=p.payload[1].toInt()==1;val v=FactoryProtocol.u16(p.payload,2)/100.0;ok to "%.2f °C".format(Locale.US,v)}}
+    private fun ledStep(): TestStep = step(
+        "LED",
+        FactoryProtocol.command(FactoryProtocol.KEY_LED),
+        FactoryProtocol.CMD_FACTORY,
+        FactoryProtocol.KEY_LED
+    ) { p ->
+        if (p.payload.size < 6) {
+            false to "LED 状态响应长度不足：${p.payload.size} B"
+        } else {
+            val states = p.payload.take(6).map { it.toInt() and 255 }
+            val pass = states.all { it == 0 }
+            pass to "状态=${FactoryProtocol.hex(p.payload)}"
+        }
+    }
     private fun generic(name:String,key:Int):TestStep=step(name,FactoryProtocol.command(key),0xFF,key){p->val ok=p.payload.isNotEmpty() && (p.payload.last().toInt() and 255)==1;ok to "状态=${p.payload.joinToString(" "){ "%02X".format(it.toInt() and 255)}}"}
     private fun startTest() {
         if (!connected) { error("请先扫描并连接眼镜"); return }
@@ -2354,6 +2570,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["固件版本"]!!.isChecked) queue.add(versionStep("固件版本"))
         if (checks["SN"]!!.isChecked) queue.add(step("SN", FactoryProtocol.command(0x06), 0xFF, 0x06) { p -> true to String(p.payload, Charsets.US_ASCII).trimEnd(0.toChar()) })
         if (checks["蓝牙 MAC"]!!.isChecked) queue.add(step("蓝牙 MAC", FactoryProtocol.command(0x04), 0xFF, 0x04) { p -> true to p.payload.joinToString(":") { "%02X".format(it.toInt() and 255) } })
+        if (checks["LED"]?.isChecked == true) queue.add(ledStep())
         if (checks["BLE 非信令"]!!.isChecked) queue.add(generic("BLE 非信令", 0x07))
         if (checks["电池"]!!.isChecked) queue.add(battery())
         if (checks["充电"]!!.isChecked) queue.add(charge())
@@ -2361,6 +2578,7 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (checks["温度"]!!.isChecked) queue.add(temp())
         if (checks["存储 NAND"]!!.isChecked) queue.add(generic("存储 NAND", 0x0D))
         if (checks["VAD"]!!.isChecked) queue.add(generic("VAD", FactoryProtocol.KEY_VAD))
+        if (checks["mic能量"]!!.isChecked) queue.addAll(dmicSteps())
         if (checks["PPG"]!!.isChecked) queue.add(generic("PPG", FactoryProtocol.KEY_PPG))
         if (checks["马达"]!!.isChecked) queue.add(generic("马达", 0x0C))
         if (checks["喇叭"]!!.isChecked) queue.add(step("喇叭", FactoryProtocol.command(FactoryProtocol.KEY_SPEAKER, byteArrayOf(1)), 0xFF, FactoryProtocol.KEY_SPEAKER) { p -> (p.payload.lastOrNull()?.toInt() == 0) to "左喇叭响应" })
@@ -2397,6 +2615,10 @@ class MainActivity : Activity(), BleTransport.Listener {
         current = queue.removeFirst()
         val c = current!!
         append("TX ${c.name}: ${FactoryProtocol.hex(c.cmd)}")
+        if (c.name == "LED") {
+            sendLedOnAndPrompt(c)
+            return
+        }
         if (c.name == "重启" || c.name == "关机" || c.name == "恢复出厂") {
             if (ble.send(c.cmd)) finishStep(true, "${c.name}指令已发送")
             else finishStep(false, "BLE 写入失败")
@@ -2418,23 +2640,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             }, c.beforeWriteDelayMs)
             return
         }
-        if (c.afterWriteDelayMs > 0) {
-            result.text = "测试中：${c.name}"
-            // Start timing at the BLE write completion, as the PC tool does after the serial write.
-            ble.send(c.cmd) { sent ->
-                if (!testing || current !== c) return@send
-                if (!sent) {
-                    finishStep(false, "BLE 写入失败")
-                    return@send
-                }
-                result.text = "测试中：${c.name}，采样等待 2 秒"
-                append("${c.name}指令已发送，等待 ${c.afterWriteDelayMs}ms 后获取能量")
-                handler.postDelayed({
-                    if (testing && current === c) finishStep(true, "采样等待完成")
-                }, c.afterWriteDelayMs)
-            }
-            return
-        }
+        if (c.name.startsWith("mic能量")) result.text = "测试中：${c.name}"
         if (!ble.send(c.cmd)) { finishStep(false, "BLE 写入失败"); return }
         handler.postDelayed({ if (testing && current === c) finishStep(false, "等待响应超时") }, c.timeout)
     }
@@ -2446,6 +2652,18 @@ class MainActivity : Activity(), BleTransport.Listener {
         if (afeWear) append("AFE 佩戴: ${if (pass) "PASS" else "FAIL"}")
         else if (!afeAux) append("${c.name}: ${if (pass) "PASS" else "FAIL"} - $value")
         if (c.name == "电池") showBatteryVoltage(value, pass)
+        if (c.name == "mic能量 静音能量") {
+            dmicQuietEnergy = pass to value
+        }
+        if (c.name == "mic能量 标准声音能量") {
+            dmicStandardEnergy = pass to value
+        }
+        if (c.name.startsWith("mic能量") && (!pass || c.name.endsWith("能量") || c.name == "mic能量 关闭")) {
+            showDmicEnergy(
+                if (!pass) "FAIL" else if (c.name == "mic能量 关闭") "PASS" else "采集中",
+                if (!pass) "${c.name}：$value" else null
+            )
+        }
         if (electrodeNoiseActive && !pass) {
             finishElectrodeNoise(false, value)
             return
@@ -2470,7 +2688,7 @@ class MainActivity : Activity(), BleTransport.Listener {
             val state = when {
                 afeWear -> if (pass) AFE_PASS_TILE_COLOR else AFE_FAIL_TILE_COLOR
                 !pass -> FAIL_TILE_COLOR
-                electrodeNoiseActive -> 0xFFFFE082.toInt()
+                electrodeNoiseActive || (c.name.startsWith("mic能量") && queue.isNotEmpty()) -> 0xFFFFE082.toInt()
                 else -> 0xFFC8E6C9.toInt()
             }
             setTile(activeTile, state)
@@ -2490,6 +2708,7 @@ class MainActivity : Activity(), BleTransport.Listener {
                 ble.send(FactoryProtocol.streamStop())
                 append("AFE 佩戴失败，已发送停止 AFE 采集")
             }
+            if (c.name.startsWith("mic能量")) ble.send(FactoryProtocol.command(FactoryProtocol.KEY_DMIC, byteArrayOf(0)))
             if (!afeWear) {
                 result.setTextColor(Color.BLACK)
                 result.text = "结果：FAIL（${c.name}）"
@@ -2514,6 +2733,93 @@ class MainActivity : Activity(), BleTransport.Listener {
             .create()
         batteryDialog?.show()
     }
-    private fun stopTest(reason:String){if(micPerfActive){finishMicPerformance(false,reason);return};if(!testing)return;testing=false;afeSingleRun=false;queue.clear();current=null;handler.removeCallbacksAndMessages(null);ble.send(FactoryProtocol.exit());result.setTextColor(Color.BLACK);result.text="结果：已停止";append(reason)}
-    override fun onDestroy(){translationPrepId++;translationPreparing=false;releaseEnglishTts();scanDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
+    private fun showDmicEnergy(state: String, failure: String?) {
+        val title = "mic能量 $state"
+        dmicEnergyDialog?.takeIf { it.isShowing }?.let {
+            it.setTitle(title)
+            renderDmicEnergyContent(failure)
+            return
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        dmicEnergyContent = content
+        renderDmicEnergyContent(failure)
+        dmicEnergyDialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("确定", null)
+            .create()
+        dmicEnergyDialog?.show()
+    }
+    private fun renderDmicEnergyContent(failure: String?) {
+        val content = dmicEnergyContent ?: return
+        content.removeAllViews()
+        addDmicEnergySection(content, "静音能量", dmicQuietEnergy, dmicQuietValues)
+        addDmicEnergySection(content, "标准声音能量", dmicStandardEnergy, dmicStandardValues)
+        failure?.let { content.addView(tv(it, 13f).apply { setTextColor(0xFFB00020.toInt()) }) }
+    }
+    private fun addDmicEnergySection(
+        root: LinearLayout,
+        label: String,
+        reading: Pair<Boolean, String>?,
+        values: List<Int>?
+    ) {
+        val status = when {
+            reading == null -> "未采集"
+            reading.first -> "PASS"
+            else -> "FAIL"
+        }
+        root.addView(tv("$label  $status", 14f).apply {
+            setTextColor(if (reading?.first == false) 0xFFB00020.toInt() else Color.BLACK)
+            setPadding(dp(8), 0, dp(8), 0)
+        })
+        if (values != null) root.addView(dmicGlassesDiagram(values))
+        if (reading != null) root.addView(tv(reading.second, 16f).apply {
+            setTextColor(Color.DKGRAY)
+            setPadding(dp(8), 0, dp(8), 0)
+        }) else root.addView(tv("暂无数据", 12f).apply { setTextColor(Color.DKGRAY) })
+        root.addView(Space(this).apply { minimumHeight = dp(2) })
+    }
+    private fun dmicGlassesDiagram(values: List<Int>): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            minimumHeight = dp(145)
+        }
+        val glasses = ImageView(this).apply {
+            setImageResource(R.drawable.ic_glasses_dmic)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = "眼镜麦克风位置示意图"
+        }
+        frame.addView(glasses, FrameLayout.LayoutParams(dp(140), dp(127), Gravity.CENTER))
+        addMicMarker(frame, "MIC3\n${values.getOrElse(2) { 0 }}", Gravity.TOP or Gravity.START, 14)
+        addMicMarker(frame, "MIC2\n${values.getOrElse(1) { 0 }}", Gravity.TOP or Gravity.END, 14)
+        addMicMarker(frame, "MIC4\n${values.getOrElse(3) { 0 }}", Gravity.TOP or Gravity.START, 96)
+        addMicMarker(frame, "MIC1\n${values.getOrElse(0) { 0 }}", Gravity.TOP or Gravity.END, 96)
+        return frame
+    }
+    private fun addMicMarker(frame: FrameLayout, text: String, gravity: Int, top: Int) {
+        val marker = tv(text, 14f).apply {
+            setTextColor(Color.BLACK)
+            setBackgroundColor(0xFFE8F5E9.toInt())
+            this.gravity = Gravity.CENTER
+            minWidth = dp(62)
+        }
+        val lp = FrameLayout.LayoutParams(dp(72), dp(46), gravity).apply {
+            topMargin = dp(top)
+            if (gravity and Gravity.END != 0) rightMargin = dp(2) else leftMargin = dp(2)
+        }
+        frame.addView(marker, lp)
+    }
+    private fun stopTest(reason:String){
+        if(micPerfActive){finishMicPerformance(false,reason);return}
+        if(!testing)return
+        if(activeTile=="mic能量") ble.send(FactoryProtocol.command(FactoryProtocol.KEY_DMIC, byteArrayOf(0)))
+        testing=false;afeSingleRun=false;queue.clear();current=null
+        handler.removeCallbacksAndMessages(null)
+        ble.send(FactoryProtocol.exit())
+        result.setTextColor(Color.BLACK);result.text="结果：已停止";append(reason)
+    }
+    override fun onDestroy(){translationPrepId++;translationPreparing=false;releaseEnglishTts();scanDialog?.dismiss();ledDialog?.dismiss();dmicEnergyDialog?.dismiss();if(electrodeNoiseActive)finishElectrodeNoise(false,"页面关闭");if(micPerfActive)finishMicPerformance(false,"页面关闭");if(meetingLive)stopMeetingLive("页面关闭");stopTranslationMode("页面关闭");closeOpusRecorder();stopTest("页面关闭");ble.disconnect();super.onDestroy()}
 }

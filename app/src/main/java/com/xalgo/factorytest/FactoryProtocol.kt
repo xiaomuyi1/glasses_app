@@ -26,6 +26,7 @@ object FactoryProtocol {
     const val KEY_TIME = 0x01
     const val KEY_WORK_STATUS = 0x15
     const val KEY_VERSION = 0x02
+    const val KEY_LED = 0x05
     const val KEY_BLE_NON_SIGNALING = 0x07
     const val KEY_BATTERY = 0x08
     const val KEY_CHARGE = 0x09
@@ -33,6 +34,7 @@ object FactoryProtocol {
     const val KEY_GSENSOR = 0x0B
     const val KEY_TEMP = 0x0D
     const val KEY_NAND = 0x0D
+    const val KEY_DMIC = 0x0C
     const val KEY_VAD = 0x12
     const val KEY_SPEAKER = 0x13
     const val KEY_MIC_RAW = 0x14
